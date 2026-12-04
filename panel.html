@@ -652,7 +652,7 @@ p {
   text-align: center;
 }
 
-input[type=text], input[type=password] {
+input[type=text] {
   flex: 1;
   min-width: 0;
   box-sizing: border-box;
@@ -1200,7 +1200,6 @@ select:focus {
 
   .primary,
   input[type=text],
-  input[type=password],
   select,
   .small,
   .seg button,
@@ -1210,7 +1209,7 @@ select:focus {
     min-height: 44px;
   }
 
-  input[type=text], input[type=password] {
+  input[type=text] {
     font-size: 16px;
   }
 
@@ -1321,9 +1320,9 @@ select:focus {
   <div class="deck" id="deck">
     <section class="card glass anim" id="card" hidden>
       <div id="panelControls">
-        <form id="connect" hidden>
+        <section id="connect" aria-labelledby="connectTitle" hidden>
           <div class="panel-heading">
-            <h1>Sync your device</h1>
+            <h1 id="connectTitle">Sync your device</h1>
             <button class="link" id="connectTroubleshoot" type="button"
                     aria-label="Troubleshoot" title="Troubleshoot" aria-controls="troubleshooting">
               <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
@@ -1334,10 +1333,10 @@ select:focus {
           </div>
           <p class="sub" id="keyHelp">Enter your Handy’s Connection Key or Autoblow’s Device Token</p>
           <div class="credential-entry">
-            <input type="password" id="key" placeholder="Key or token"
+            <input type="text" id="key" placeholder="Key or token"
                    aria-label="Handy key or Autoblow token" aria-describedby="keyHelp"
-                   autocomplete="off" spellcheck="false" maxlength="512">
-            <button class="primary" id="go">Connect</button>
+                   autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512">
+            <button class="primary" id="go" type="button">Connect</button>
           </div>
           <div class="err" id="connectErr" role="alert" hidden></div>
           <button class="link support-link" id="disconnectFromConnect" type="button" hidden>Disconnect</button>
@@ -1348,7 +1347,7 @@ select:focus {
                href="https://www.thehandy.com/?ref=johnny_guides&amp;utm_source=johnny_guides&amp;utm_medium=affiliate&amp;utm_campaign=General+Affiliate+program&amp;tap_s=10629959-8bfa33"
                target="_blank" rel="sponsored noopener">Buy a Handy</a>
           </div>
-        </form>
+        </section>
 
         <div id="status" hidden>
           <div class="row">
@@ -2678,9 +2677,16 @@ function drifted() {
 }
 
 // ---- messages from inject.js ----------
+function allowedParent(origin) {
+  if (origin === location.origin || CFG.origins.includes(origin)) return true;
+  // Wildcards in the server's CSP cover HTTPS subdomains, not the apex or other ports.
+  const match = /^https:\/\/[a-z0-9.-]+\.(onlyfans|fansly|pornhub)\.com$/i.exec(origin);
+  return !!match && CFG.origins.includes('https://*.' + match[1].toLowerCase() + '.com');
+}
+
 window.addEventListener('message', (e) => {
   if (e.source !== window.parent) return;
-  if (!CFG.origins.includes(e.origin) && e.origin !== location.origin) return;
+  if (!allowedParent(e.origin)) return;
 
   const first = !host;
   host = e.source;
@@ -3802,7 +3808,7 @@ $('pill').onclick = () => {
   pauseForUsage();
 };
 
-// A saved key can fill an idle form without starting a connection.
+// A saved key can fill the idle field without starting a connection.
 function recallKey() {
   if (phase !== 'connect' || moving || releaseControl || serviceStopping || keyEdited) return;
   const preferred = store.get('jg.device');
@@ -3817,8 +3823,7 @@ window.addEventListener('storage', (e) => {
 });
 window.addEventListener('focus', recallKey);
 
-$('connect').onsubmit = (e) => {
-  e.preventDefault();
+function connectFromKey() {
   if (phase === 'connecting' || serviceStopping) return;
 
   const typed = $('key').value.trim();
@@ -3847,6 +3852,13 @@ $('connect').onsubmit = (e) => {
   }
   key = typed;
   connect({ manual: true, detectVendor });
+}
+
+$('go').onclick = connectFromKey;
+$('key').onkeydown = (e) => {
+  if (e.key !== 'Enter' || e.isComposing || e.repeat) return;
+  e.preventDefault();
+  connectFromKey();
 };
 
 $('key').oninput = () => {
