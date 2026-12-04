@@ -158,7 +158,8 @@ class AutoblowDevice {
     this.cluster = null;
 
     const found = await this.call(LATENCY_ORIGIN, '/autoblow/connected', {}, signal);
-    if (found.connected !== true) throw new Error('Autoblow is offline.');
+    if (typeof found.connected !== 'boolean') throw new Error('Autoblow returned an invalid response.');
+    if (!found.connected) throw autoblowError('Autoblow is offline.', { offline: true });
     if (found.deviceType !== 'autoblow-ultra') throw new Error('Works with the Autoblow Ultra only.');
     if (typeof found.cluster !== 'string') throw new Error('Autoblow returned an invalid cluster.');
 

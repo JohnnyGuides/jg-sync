@@ -9,6 +9,9 @@
 
   const PANEL_ORIGIN = 'https://johnnyguides.com';
   const PROTOCOL = 1;
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  const capture = { capture: true, signal };
 
   const touch = matchMedia('(pointer:coarse)').matches && innerWidth < 950;
   const viewportWidth = () => window.visualViewport?.width || innerWidth;
@@ -90,6 +93,19 @@
   // The video being synced, and the element around it that the panel sits in.
   let video = null;
   let box = null;
+  let captionVideo = null;
+  let captionUrl;
+  let captionVersion = 1;
+
+  function captionSource() {
+    const url = video?.currentSrc;
+    if (video !== captionVideo || url !== captionUrl) {
+      captionVideo = video;
+      captionUrl = url;
+      captionVersion++;
+    }
+    return captionVersion;
+  }
 
   let panelReady = false;
   let panelOpen = false;
@@ -153,8 +169,8 @@
     lastInput = Date.now();
   };
 
-  document.addEventListener('pointerdown', onPointerDown, true);
-  document.addEventListener('keydown', onKeyDown, true);
+  document.addEventListener('pointerdown', onPointerDown, capture);
+  document.addEventListener('keydown', onKeyDown, capture);
 
   const viewerPost = (v) => {
     if (viewed && viewed.v === v && viewed.src === v.currentSrc) return viewed.id;
@@ -265,7 +281,7 @@
     if (poppedOut()) placeFrame();
   };
 
-  document.addEventListener('scroll', followPlayer, true);
+  document.addEventListener('scroll', followPlayer, capture);
 
   // The width matters because the settings open beside the card on a short, wide player.
   const roomWidth = () => {
@@ -294,6 +310,10 @@
     const state = {
       type: 'state',
       v: PROTOCOL,
+      captionDrag: true,
+      captionMask: captionSource(),
+      captionMaskReady: maskMatchesVideo() && !!videoPicture(),
+      playerCredits: true,
       postId: null,
       mediaId: null,
       t: 0,
@@ -379,9 +399,11 @@
   };
 
   // Subtitles and credit links are drawn inside the player box, so they show in fullscreen too.
-  // The panel sends cues as [startMs, endMs, text] and links as { url, label, shown: [[startMs, endMs]] }.
+  // Cues are [startMs, endMs, text]. Cue and credit times are in milliseconds.
   let cues = null;
-  let links = null;
+  let burnedCues = [];
+  let burnedSource;
+  let burnedDuration = null;
   let paintRequest = 0;
   let captionStyled = '';
   let look = {
@@ -395,28 +417,269 @@
   };
 
   const caption = document.createElement('div');
+  caption.className = 'jg-sync-caption';
   const captionText = caption.appendChild(document.createElement('span'));
+  let captionDrag = null;
 
-  const creditLink = document.createElement('a');
-  creditLink.target = '_blank';
-  creditLink.rel = 'noopener noreferrer';
-  Object.assign(creditLink.style, {
-    position: 'absolute',
-    left: '8px',
-    top: '8px',
-    zIndex: '2147483645',
-    padding: '5px 11px',
-    borderRadius: '999px',
-    background: 'rgba(20,20,22,.8)',
-    color: '#fff',
-    font: '600 13px/1.3 system-ui,sans-serif',
-    textDecoration: 'none',
-    boxShadow: '0 2px 8px rgba(0,0,0,.35)',
-  });
+  const playerCredits = createPlayerCredits(touch);
 
-  // a click on the link shouldn't pause the video
-  for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick']) {
-    creditLink.addEventListener(type, (e) => e.stopPropagation());
+  function createPlayerCredits(touch, onToggle) {
+    const inset = touch ? '8px' : '14px';
+    const controls = document.createElement('div');
+    controls.className = 'jg-sync-credits';
+    Object.assign(controls.style, {
+      position: 'absolute',
+      left: inset,
+      top: inset,
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'flex-start',
+      maxHeight: 'calc(100% - ' + inset + ')',
+      zIndex: '2147483645',
+      maxWidth: touch ? 'calc(100% - 16px)' : 'min(220px, 46%)',
+      font: '13px/1.35 system-ui, sans-serif',
+      color: '#f1efe8',
+    });
+
+    const surface = {
+      background: 'rgba(22,22,24,.92)',
+      border: '1px solid rgba(255,255,255,.3)',
+      boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.35)',
+    };
+    const badge = document.createElement('div');
+    badge.className = 'jg-sync-credit-badge';
+    Object.assign(badge.style, surface, {
+      display: 'flex',
+      flexShrink: '0',
+      alignItems: 'center',
+      position: 'relative',
+      width: 'max-content',
+      boxSizing: 'border-box',
+      borderRadius: '999px',
+      minHeight: touch ? '44px' : '34px',
+      maxWidth: '100%',
+      padding: '5px 12px',
+      color: 'inherit',
+      font: 'inherit',
+      overflow: 'hidden',
+      textAlign: 'left',
+      whiteSpace: 'pre-line',
+      overflowWrap: 'anywhere',
+    });
+
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('aria-expanded', 'false');
+    Object.assign(button.style, {
+      position: 'absolute',
+      inset: '0',
+      width: '100%',
+      padding: '0',
+      border: '0',
+      borderRadius: 'inherit',
+      background: 'transparent',
+      cursor: 'pointer',
+    });
+
+    const text = document.createElement('div');
+    text.className = 'jg-sync-credit-text';
+    Object.assign(text.style, { position: 'relative', pointerEvents: 'none', minWidth: '0' });
+
+    const list = document.createElement('div');
+    list.className = 'jg-sync-credit-list';
+    list.tabIndex = 0;
+    list.setAttribute('aria-label', 'Credits');
+    list.hidden = true;
+    list.inert = true;
+    Object.assign(list.style, surface, {
+      borderRadius: '12px',
+      marginTop: '7px',
+      padding: '10px 12px',
+      width: 'min(260px, calc(100vw - 32px))',
+      boxSizing: 'border-box',
+      maxHeight: '36vh',
+      minHeight: '0',
+      overflow: 'auto',
+      colorScheme: 'dark',
+      scrollbarWidth: 'thin',
+      scrollbarColor: 'rgba(255, 255, 255, .25) transparent',
+      overscrollBehavior: 'contain',
+      overflowWrap: 'anywhere',
+    });
+    badge.append(button, text);
+    controls.append(badge, list);
+
+    let entries = [];
+    let time = 0;
+    let timed = false;
+    let listOpen = false;
+    let listMotion;
+    let resize;
+    let renderedCredit;
+
+    function sourceLink(url) {
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      Object.assign(link.style, { color: 'inherit', textDecoration: 'none' });
+      return link;
+    }
+
+    function sourceArrow(text = '↗') {
+      const arrow = document.createElement('span');
+      arrow.textContent = text;
+      arrow.setAttribute('aria-hidden', 'true');
+      arrow.style.color = '#a3d8f4';
+      return arrow;
+    }
+
+    function renderEntry(credit, index) {
+      const item = document.createElement('div');
+      item.style.padding = '5px 0';
+      if (index) item.style.borderTop = '1px solid rgba(255, 255, 255, .15)';
+      if (credit.description) {
+        item.textContent = credit.description;
+        item.style.whiteSpace = 'pre-line';
+        return item;
+      }
+
+      const title = document.createElement('strong');
+      title.textContent = credit.title;
+      if (credit.url) {
+        const link = sourceLink(credit.url);
+        Object.assign(link.style, { display: 'flex', justifyContent: 'space-between', gap: '8px' });
+        link.append(title, sourceArrow());
+        item.append(link);
+      } else {
+        item.append(title);
+      }
+      for (const role of credit.roles) {
+        const row = item.appendChild(document.createElement('div'));
+        row.textContent = role;
+      }
+      return item;
+    }
+
+    function renderBadge(lines, credit) {
+      const script = lines.findIndex((line) => line.startsWith('Script by '));
+      const rows = lines.map((line) => {
+        const row = document.createElement('div');
+        row.textContent = line;
+        return row;
+      });
+
+      badge.style.paddingRight = credit?.url && script < 0 ? '32px' : '12px';
+      if (credit?.url) {
+        const link = sourceLink(credit.url);
+        link.style.pointerEvents = 'auto';
+        if (script >= 0) {
+          const name = document.createElement('u');
+          name.textContent = lines[script].slice('Script by '.length);
+          link.append(name, sourceArrow('\u00a0↗'));
+          rows[script].replaceChildren('Script by ', link);
+        } else {
+          Object.assign(link.style, { position: 'absolute', top: '-4px', left: '100%', padding: '4px 6px' });
+          link.setAttribute('aria-label', credit.title);
+          link.append(sourceArrow());
+          rows.push(link);
+        }
+      }
+
+      if (text.contains(document.activeElement)) button.focus({ preventScroll: true });
+      text.replaceChildren(...rows);
+    }
+
+    function renderAt(ms) {
+      time = ms;
+      const credit = !listOpen && timed
+        ? entries.find((item) => item.shown.some(([start, end]) => start <= ms && ms < end)) ?? null
+        : null;
+      if (renderedCredit === credit) return;
+
+      const lines = credit?.roles.length ? credit.roles : [credit?.label || 'Credits'];
+      const label = lines.join('\n');
+      const before = badge.getBoundingClientRect();
+      resize?.cancel();
+      resize = null;
+      const hadLabel = renderedCredit !== undefined;
+      renderedCredit = credit;
+      button.setAttribute('aria-label', lines.join(' '));
+      button.title = label === 'Credits' ? 'Show all credits' : label + ' · Show all credits';
+      renderBadge(lines, credit);
+      const after = badge.getBoundingClientRect();
+      if (hadLabel && before.width) {
+        const motion = { duration: 180, easing: 'ease-out' };
+        text.getAnimations().forEach(animation => animation.cancel());
+        text.animate([{ opacity: .25, translate: '0 -3px' }, { opacity: 1, translate: '0 0' }], motion);
+        if (before.width !== after.width || before.height !== after.height) {
+          resize = badge.animate(
+            [before, after].map(({ width, height }) => ({ width: width + 'px', height: height + 'px' })),
+            motion,
+          );
+        }
+      }
+    }
+
+    function setOpen(open) {
+      if (listOpen === open) return;
+      listOpen = open;
+      list.inert = !open;
+      button.setAttribute('aria-expanded', String(open));
+
+      const closed = { opacity: 0, translate: '0 -5px' };
+      const shown = { opacity: 1, translate: '0 0' };
+      const style = getComputedStyle(list);
+      const from = list.hidden ? closed : { opacity: style.opacity, translate: style.translate };
+      listMotion?.cancel();
+      list.hidden = false;
+      if (list.getClientRects().length) {
+        const motion = list.animate([from, open ? shown : closed], { duration: 180, easing: 'ease-out', fill: 'both' });
+        listMotion = motion;
+        motion.onfinish = () => {
+          if (listMotion !== motion) return;
+          list.hidden = !listOpen;
+          motion.cancel();
+          listMotion = null;
+        };
+      } else {
+        list.hidden = !open;
+        listMotion = null;
+      }
+      renderAt(time);
+    }
+
+    function setOpenFromUser(open) {
+      setOpen(open);
+      onToggle?.(open);
+    }
+
+    button.onclick = () => setOpenFromUser(!listOpen);
+    controls.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !listOpen) return;
+      event.stopPropagation();
+      setOpenFromUser(false);
+      button.focus();
+    });
+
+    // The player also listens for clicks on its overlay.
+    for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick']) {
+      controls.addEventListener(type, (event) => event.stopPropagation());
+    }
+
+    return {
+      element: controls,
+      get hasEntries() { return entries.length > 0; },
+      get timed() { return timed; },
+      setEntries(next) {
+        entries = next || [];
+        timed = entries.some((credit) => credit.shown.length);
+        list.replaceChildren(...entries.map(renderEntry));
+        if (!entries.length) setOpen(false);
+      },
+      setOpen,
+      renderAt,
+    };
   }
 
   const rgba = (hex, alpha) => {
@@ -431,43 +694,262 @@
     return Math.min(max, Math.max(min, value));
   };
 
-  const timeRanges = (list) => {
-    if (!Array.isArray(list)) return [];
+  captionText.addEventListener('pointerdown', (e) => {
+    if (!look.draggable || !box || !e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = captionText.getBoundingClientRect();
+    captionDrag = {
+      id: e.pointerId, x: e.clientX, y: e.clientY,
+      offsetX: e.clientX - rect.left, offsetY: e.clientY - rect.top,
+      point: null,
+    };
+    captionText.setPointerCapture(e.pointerId);
+    captionText.style.cursor = 'grabbing';
+  });
 
-    return list.filter((range) => Array.isArray(range)
-      && Number.isFinite(range[0])
-      && Number.isFinite(range[1])
-      && range[1] > range[0]);
+  captionText.addEventListener('pointermove', (e) => {
+    const drag = captionDrag;
+    if (!drag || e.pointerId !== drag.id) return;
+    e.stopPropagation();
+    if (!drag.point && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return;
+    if (!drag.point) {
+      frame.contentWindow?.postMessage({ type: 'caption-position', dragging: true }, PANEL_ORIGIN);
+    }
+    const player = box.getBoundingClientRect();
+    const rect = captionText.getBoundingClientRect();
+    const width = Math.max(1, player.width - rect.width);
+    const height = Math.max(1, player.height * (look.keepBottomClear ? .8 : 1) - rect.height);
+    const x = clamp((e.clientX - drag.offsetX - player.left) / width * 100, 0, 100, 50);
+    const y = clamp((e.clientY - drag.offsetY - player.top) / height * 100, 0, 100, 50);
+    drag.point = { x, y };
+    drawCaption(captionText.textContent);
+  });
+
+  const finishCaptionDrag = (save) => {
+    if (!captionDrag) return;
+    const drag = captionDrag;
+    captionDrag = null;
+    captionText.style.cursor = look.draggable ? 'grab' : '';
+    if (captionText.hasPointerCapture(drag.id)) captionText.releasePointerCapture(drag.id);
+    if (!drag.point) return;
+    const point = save ? drag.point : null;
+    if (point) look = { ...look, place: 'custom', custom: point };
+    frame.contentWindow?.postMessage({ type: 'caption-position', ...point }, PANEL_ORIGIN);
   };
 
-  const drawCaption = (text) => {
+  captionText.addEventListener('pointerup', (e) => {
+    if (e.pointerId !== captionDrag?.id) return;
+    e.stopPropagation();
+    finishCaptionDrag(true);
+  });
+  for (const type of ['pointercancel', 'lostpointercapture']) {
+    captionText.addEventListener(type, (e) => {
+      if (e.pointerId === captionDrag?.id) finishCaptionDrag(false);
+    });
+  }
+  for (const type of ['mousedown', 'click', 'dblclick']) {
+    captionText.addEventListener(type, (e) => e.stopPropagation());
+  }
+
+  const isTimeRange = (range) => Array.isArray(range)
+    && Number.isFinite(range[0])
+    && Number.isFinite(range[1])
+    && range[1] > range[0];
+
+  function readBurnedLayout(message) {
+    if (!video || message.captionMask !== captionSource() || !Array.isArray(message.burnedLayout)) return [];
+    const { mediaId, postId } = idsNow(video);
+    if ((mediaId?.toLowerCase() ?? null) !== message.mediaId || (postId?.toLowerCase() ?? null) !== message.postId) return [];
+    return message.burnedLayout.slice(0, 5000).filter(cue => isTimeRange(cue) && Array.isArray(cue[2])
+      && cue[2].length > 0 && cue[2].length <= 4 && cue[2].every(rect => Array.isArray(rect)
+        && rect.length === 4 && rect.every(value => Number.isFinite(value) && value >= 0 && value <= 1)
+        && rect[2] > rect[0] && rect[3] > rect[1]));
+  }
+
+  function maskMatchesVideo() {
+    return !!video && burnedCues.length > 0 && burnedSource === video.currentSrc && video.readyState >= 2 && !video.error
+      && (burnedDuration == null || Math.abs(video.duration * 1000 - burnedDuration) <= 750);
+  }
+
+  function burnedCueAt(time) {
+    let low = 0;
+    let high = burnedCues.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (burnedCues[mid][0] <= time) low = mid + 1;
+      else high = mid;
+    }
+    const cue = burnedCues[low - 1];
+    return cue && time < cue[1] ? cue : null;
+  }
+
+  const burnedMask = document.createElement('div');
+  burnedMask.className = 'jg-sync-burned-mask';
+  burnedMask.setAttribute('aria-hidden', 'true');
+  Object.assign(burnedMask.style, { position: 'absolute', inset: '0', pointerEvents: 'none', zIndex: '2147483644' });
+  // WebKit can leave cross-origin video sharp behind a backdrop filter even when CSS.supports passes.
+  const maskUsesBackdrop = navigator.vendor === 'Google Inc.' && CSS.supports('backdrop-filter', 'blur(1px)');
+  let maskTime = -1;
+  let maskKey = '';
+  let maskAnchor;
+
+  function clearBurnedMask() {
+    burnedMask.remove();
+    maskKey = '';
+    maskTime = -1;
+    maskAnchor = null;
+  }
+
+  function videoPicture() {
+    const style = getComputedStyle(video);
+    const { videoWidth, videoHeight } = video;
+    if (!videoWidth || !videoHeight || style.transform !== 'none') return null;
+    const position = style.objectPosition.split(' ');
+    if (position.length !== 2 || position.some(value => !/^-?[\d.]+(?:%|px)$/.test(value))) return null;
+
+    const frame = video.getBoundingClientRect();
+    const player = box.getBoundingClientRect();
+    if (!frame.width || !frame.height || !player.width || !player.height) return null;
+    const left = (frame.left - player.left) * box.offsetWidth / player.width - box.clientLeft + video.clientLeft + parseFloat(style.paddingLeft);
+    const top = (frame.top - player.top) * box.offsetHeight / player.height - box.clientTop + video.clientTop + parseFloat(style.paddingTop);
+    const frameWidth = video.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const frameHeight = video.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+    if (frameWidth <= 0 || frameHeight <= 0) return null;
+    const fit = Math.min(frameWidth / videoWidth, frameHeight / videoHeight);
+    const scale = style.objectFit === 'cover' ? Math.max(frameWidth / videoWidth, frameHeight / videoHeight)
+      : style.objectFit === 'scale-down' ? Math.min(fit, 1) : style.objectFit === 'none' ? 1 : fit;
+    const width = style.objectFit === 'fill' ? frameWidth : videoWidth * scale;
+    const height = style.objectFit === 'fill' ? frameHeight : videoHeight * scale;
+    const offset = (value, room) => parseFloat(value) * (value.endsWith('%') ? room / 100 : 1);
+    return { x: left + offset(position[0], frameWidth - width), y: top + offset(position[1], frameHeight - height),
+      width, height, left, top, right: left + frameWidth, bottom: top + frameHeight };
+  }
+
+  function drawBurnedMask(row) {
+    const picture = videoPicture();
+    if (!picture || video.readyState < 2 || video.error) return null;
+    const { x, y, width, height, left, top, right, bottom } = picture;
+    const margin = width * (.01 + look.blurMargin * .00024);
+    const blur = width * .0055;
+    const bleed = blur * 3;
+    const feather = margin * .6;
+    const key = JSON.stringify([row[0], picture, look.blurMargin]);
+    if (key !== maskKey) {
+      maskKey = key;
+      maskTime = -1;
+      const lines = row[2].map(([l, t, r, b]) => ({
+        l: Math.max(left, x + l * width), t: Math.max(top, y + t * height),
+        r: Math.min(right, x + r * width), b: Math.min(bottom, y + b * height),
+      })).filter(({ l, t, r, b }) => r > l && b > t);
+      if (!lines.length) return null;
+      const lastLine = lines.reduce((lowest, line) => line.b > lowest.b ? line : lowest);
+      const center = (lastLine.l + lastLine.r) / 2;
+      maskAnchor = { x: center, y: (lastLine.t + lastLine.b) / 2,
+        width: Math.min((right - left) * .9, 2 * Math.min(center - left, right - center)), height };
+
+      while (burnedMask.children.length < lines.length) {
+        const band = document.createElement('div');
+        if (!maskUsesBackdrop) band.append(document.createElement('canvas'));
+        burnedMask.append(band);
+      }
+      for (const [i, band] of [...burnedMask.children].entries()) {
+        const line = lines[i];
+        band.hidden = !line;
+        if (!line) continue;
+        const l = Math.max(left, line.l - margin);
+        const t = Math.max(top, line.t - margin);
+        const r = Math.min(right, line.r + margin);
+        const b = Math.min(bottom, line.b + margin);
+        const fade = `transparent, #000 ${feather}px, #000 calc(100% - ${feather}px), transparent`;
+        Object.assign(band.style, { position: 'absolute', overflow: 'hidden',
+          left: l + 'px', top: t + 'px', width: r - l + 'px', height: b - t + 'px',
+          maskImage: `linear-gradient(to right, ${fade}), linear-gradient(${fade})`, maskComposite: 'intersect' });
+        if (maskUsesBackdrop) {
+          band.style.backdropFilter = `blur(${blur}px)`;
+          continue;
+        }
+
+        const sx = Math.max(x, l - bleed);
+        const sy = Math.max(y, t - bleed);
+        const sw = Math.min(x + width, r + bleed) - sx;
+        const sh = Math.min(y + height, b + bleed) - sy;
+        const patch = band.firstElementChild;
+        patch.crop = [(sx - x) / width, (sy - y) / height, sw / width, sh / height];
+        patch.width = Math.ceil(sw * .65);
+        patch.height = Math.ceil(sh * .65);
+        Object.assign(patch.style, { position: 'absolute', maxWidth: 'none', maxHeight: 'none',
+          width: sw + 'px', height: sh + 'px', left: sx - l + 'px', top: sy - t + 'px', filter: `blur(${blur}px)` });
+      }
+    }
+
+    if (burnedMask.parentNode !== box) box.append(burnedMask);
+    if (maskUsesBackdrop) return maskAnchor;
+
+    const time = video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
+    if (maskTime !== time) {
+      const { videoWidth, videoHeight } = video;
+      try {
+        for (const band of burnedMask.children) {
+          if (band.hidden) continue;
+          const patch = band.firstElementChild;
+          const context = patch.getContext('2d');
+          if (!context) return null;
+          const [sx, sy, sw, sh] = patch.crop;
+          context.drawImage(video, sx * videoWidth, sy * videoHeight, sw * videoWidth, sh * videoHeight, 0, 0, patch.width, patch.height);
+        }
+      } catch (error) {
+        if (!(error instanceof DOMException)) throw error;
+        return null;
+      }
+      maskTime = time;
+    }
+    return maskAnchor;
+  }
+
+  const drawCaption = (text, mask) => {
     if (caption.parentNode !== box) box.append(caption);
     if (captionText.textContent !== text) captionText.textContent = text;
 
     // The styles only need setting again when the look or the player's height changed.
-    const fontSize = Math.max(12, Math.round(box.clientHeight * 0.045 * look.size / 100));
-    const key = JSON.stringify(look) + fontSize;
+    const point = captionDrag?.point || (look.place === 'custom' ? look.custom : null);
+    const anchor = !point && look.place === 'bottom' ? mask : null;
+    const place = look.place === 'bottom' && look.blurMargin != null && !anchor ? 'top' : look.place;
+    const fontSize = Math.max(12, Math.round((anchor?.height || box.clientHeight) * 0.045 * look.size / 100));
+    const key = JSON.stringify([look, point, fontSize, anchor]);
     if (captionStyled === key) return;
     captionStyled = key;
 
     Object.assign(caption.style, {
       position: 'absolute',
-      left: '0',
-      right: '0',
-      top: '',
-      bottom: '',
-      [look.place]: look.lift + '%',
-      padding: '0 5%',
+      left: anchor ? anchor.x + 'px' : '0',
+      right: anchor ? 'auto' : '0',
+      width: anchor ? anchor.width + 'px' : '',
+      fontSize: anchor ? fontSize + 'px' : '',
+      transform: anchor ? 'translate(-50%, calc(.65em - 100%))' : '',
+      top: anchor ? anchor.y + 'px' : point ? '0' : place === 'top' ? look.lift + '%' : '',
+      bottom: point ? (look.keepBottomClear ? '20%' : '0') : !anchor && place === 'bottom' ? look.lift + '%' : '',
+      padding: point || anchor ? '0' : '0 5%',
       textAlign: 'center',
       pointerEvents: 'none',
+      touchAction: look.draggable ? 'none' : '',
       zIndex: '2147483645',
     });
 
     Object.assign(captionText.style, {
+      position: point ? 'absolute' : '',
+      left: point ? point.x + '%' : '',
+      top: point ? point.y + '%' : '',
+      transform: point ? `translate(-${point.x}%, -${point.y}%)` : '',
+      maxWidth: point ? '90%' : '',
+      width: point ? 'max-content' : '',
+      pointerEvents: look.draggable ? 'auto' : '',
+      userSelect: look.draggable ? 'none' : '',
+      cursor: look.draggable ? (captionDrag ? 'grabbing' : 'grab') : '',
       whiteSpace: 'pre-line',
       font: `600 ${fontSize}px/1.3 system-ui,sans-serif`,
       color: rgba(look.color, look.text / 100),
-      background: `rgba(0,0,0,${look.back / 100})`,
+      background: anchor ? 'transparent' : `rgba(0,0,0,${look.back / 100})`,
       padding: '.08em .35em',
       borderRadius: '.2em',
       webkitBoxDecorationBreak: 'clone',
@@ -476,37 +958,73 @@
     });
   };
 
-  const paint = () => {
-    paintRequest = cues || links ? requestAnimationFrame(paint) : 0;
-
-    // Without a mounted video the time is NaN, and then nothing below matches.
-    const now = video && box ? video.currentTime * 1000 : NaN;
-
-    const cueTime = now - look.delay;
-    const text = cues
-      ? cues.filter((cue) => cue[0] <= cueTime && cueTime < cue[1]).map((cue) => cue[2]).join('\n')
-      : '';
-    if (text) drawCaption(text);
-    else caption.remove();
-
-    const credit = links && links.find((link) => link.shown.some(([start, end]) => start <= now && now < end));
-    if (!credit) {
-      creditLink.remove();
+  const drawCredits = () => {
+    const overlay = playerCredits.element;
+    if (!playerCredits.hasEntries || !video || !box) {
+      overlay.remove();
       return;
     }
 
-    if (creditLink.parentNode !== box) box.append(creditLink);
-    if (creditLink.getAttribute('href') !== credit.url) creditLink.href = credit.url;
-    if (creditLink.textContent !== credit.label) creditLink.textContent = credit.label;
+    if (overlay.parentNode !== box) box.append(overlay);
+    playerCredits.renderAt(video.currentTime * 1000);
+  };
+
+  const requestPaint = () => {
+    if (!paintRequest && video && box && (cues?.length || (playerCredits.timed && !video.paused && !video.ended))) {
+      paintRequest = requestAnimationFrame(paint);
+    }
+  };
+
+  const paint = () => {
+    paintRequest = 0;
+    if (!video || !box) return;
+
+    if (cues?.length) {
+      const time = video.currentTime * 1000;
+      const cueTime = time - look.delay;
+      const active = cues.filter(cue => cue[0] <= cueTime && cueTime < cue[1]);
+      const text = active.map(cue => cue[2]).join('\n');
+      const row = text && look.blurMargin != null && maskMatchesVideo() ? burnedCueAt(time) : null;
+      const replacesCue = row && active.some(sub => sub[0] < row[1] && sub[1] > row[0]);
+      const mask = replacesCue ? drawBurnedMask(row) : null;
+      if (!mask) clearBurnedMask();
+      if (text) drawCaption(text, mask);
+      else if (!captionDrag) caption.remove();
+    }
+
+    if (playerCredits.timed) drawCredits();
+    requestPaint();
   };
 
   const repaint = () => {
-    if (!paintRequest && (cues || links)) paintRequest = requestAnimationFrame(paint);
-    if (!cues) caption.remove();
-    if (!links) creditLink.remove();
+    if (!cues?.length) {
+      finishCaptionDrag(false);
+      caption.remove();
+      clearBurnedMask();
+    }
+    drawCredits();
+    requestPaint();
+  };
+
+  const unmount = () => {
+    finishCaptionDrag(false);
+    box?.removeEventListener('pointermove', wake, true);
+    cancelAnimationFrame(paintRequest);
+    paintRequest = 0;
+    video = null;
+    box = null;
+    caption.remove();
+    clearBurnedMask();
+    burnedCues = [];
+    playerCredits.element.remove();
   };
 
   const mount = (v, into) => {
+    finishCaptionDrag(false);
+    if (v !== video) {
+      burnedCues = [];
+      clearBurnedMask();
+    }
     video = v;
 
     if (box) box.removeEventListener('pointermove', wake, true);
@@ -529,6 +1047,7 @@
     }
 
     glide();
+    repaint();
     send();
   };
 
@@ -541,6 +1060,11 @@
       return;
     }
     if (v !== video) return;
+    if (e.type === 'seeked') maskTime = -1;
+    if (playerCredits.timed) {
+      drawCredits();
+      requestPaint();
+    }
 
     // viewer pressed play, tell the panel so its Pause lifts too
     if (e.type === 'play' && panelReady && Date.now() - lastInput < 1500) {
@@ -551,7 +1075,7 @@
   };
 
   for (const type of MEDIA_EVENTS) {
-    document.addEventListener(type, onMedia, true);
+    document.addEventListener(type, onMedia, capture);
   }
 
   const resizeFrame = (message) => {
@@ -592,21 +1116,32 @@
     size: clamp(sent.size, 50, 200, 100),
     text: clamp(sent.text, 10, 100, 100),
     back: clamp(sent.back, 0, 100, 50),
-    place: sent.place === 'top' ? 'top' : 'bottom',
+    place: sent.place === 'custom' && sent.draggable === true ? 'custom' : sent.place === 'top' ? 'top' : 'bottom',
     lift: clamp(sent.lift, 0, 45, 10),
     delay: clamp(sent.delay, -500, 500, 0),
+    blurMargin: Number.isFinite(sent.blurMargin) ? clamp(sent.blurMargin, 0, 100, 0) : null,
+    draggable: sent.draggable === true,
+    keepBottomClear: sent.keepBottomClear === true,
+    custom: {
+      x: clamp(sent.custom?.x, 0, 100, 50),
+      y: clamp(sent.custom?.y, 0, 100, 50),
+    },
   });
 
   const readCredits = (sent) => {
-    if (!Array.isArray(sent)) return null;
+    if (!Array.isArray(sent)) return [];
 
-    return sent
-      .filter((link) => link && typeof link.url === 'string' && typeof link.label === 'string')
-      .filter((link) => /^https:\/\/[^\s"<>]+$/.test(link.url))
+    return sent.slice(0, 51)
+      .filter((link) => link && typeof (link.title ?? link.label) === 'string')
       .map((link) => ({
-        url: link.url,
-        label: link.label.slice(0, 80) + ' \u2197',
-        shown: timeRanges(link.shown),
+        url: typeof link.url === 'string' && /^https:\/\/[^\s"<>]+$/.test(link.url) ? link.url : '',
+        title: (link.title ?? link.label).slice(0, 4000),
+        label: (typeof link.label === 'string' ? link.label : link.title).slice(0, 100),
+        description: typeof link.description === 'string' ? link.description.slice(0, 4000) : '',
+        roles: Array.isArray(link.roles) ? link.roles.filter((role) => typeof role === 'string').slice(0, 10) : [],
+        shown: Array.isArray(link.shown)
+          ? link.shown.filter((range) => isTimeRange(range) && range[0] >= 0).slice(0, 20)
+          : [],
       }));
   };
 
@@ -644,9 +1179,14 @@
       case 'subs':
         cues = null;
         if (Array.isArray(message.cues)) {
-          cues = message.cues.filter((cue) => timeRanges([cue]).length && typeof cue[2] === 'string');
+          cues = message.cues.filter((cue) => isTimeRange(cue) && typeof cue[2] === 'string');
         }
+        clearBurnedMask();
+        burnedSource = video?.currentSrc;
+        burnedDuration = Number.isInteger(message.burnedDuration) ? message.burnedDuration : null;
+        burnedCues = readBurnedLayout(message);
         repaint();
+        send();
         break;
 
       case 'look':
@@ -654,7 +1194,7 @@
         break;
 
       case 'credits':
-        links = readCredits(message.links);
+        playerCredits.setEntries(readCredits(message.entries ?? message.links));
         repaint();
         break;
 
@@ -672,12 +1212,12 @@
     }
   };
 
-  window.addEventListener('message', onMessage);
+  window.addEventListener('message', onMessage, { signal });
 
   frame.addEventListener('load', () => {
     panelReady = true;
     send();
-  });
+  }, { signal });
 
   // Sync badge on every video, Fansly attachment and thumbnail that has a script.
   // The playing video has the pill instead.
@@ -811,7 +1351,7 @@
     return { left: mediaRect.left, top, width: mediaRect.width, height: bottom - top };
   };
 
-  // During one mark() pass, remember each ancestor's links and video count. Without it a Fansly ffeed whose post links haven't rendered yet gets rescanned for every single card.
+  // Cache ancestor scans for one pass so a feed with no post links yet is scanned only once.
   let idMemo = null;
   let videoMemo = null;
 
@@ -1275,12 +1815,12 @@
 
     let left = barRect.left - boxRect.left;
     if (around) left = Math.max(8, Math.min(boxRect.width - width - 8, pointerX - boxRect.left - width / 2));
-    const top = barRect.top - boxRect.top - height - (around ? 40 : 10);
+    const top = barRect.top - boxRect.top - height;
 
     Object.assign(strip.style, {
       position: 'absolute',
       left: Math.round(left) + 'px',
-      top: Math.round(top) + 'px',
+      top: `calc(${Math.round(top)}px - ${around ? 1.25 : .75}em)`,
       width: width + 'px',
       height: height + 'px',
       borderRadius: '6px',
@@ -1298,7 +1838,7 @@
     else strip.style.opacity = '0';
   };
 
-  document.addEventListener('pointermove', onPointerMove, true);
+  document.addEventListener('pointermove', onPointerMove, capture);
 
   // The pill hides after 2.5 s without the pointer moving over the player (in fullscreen also
   // while paused). video.js has an idle class for that. Elsewhere we time it ourselves,
@@ -1333,10 +1873,7 @@
   let ticks = 0;
 
   const tick = setInterval(() => {
-    if (video && !video.isConnected) {
-      video = null;
-      box = null;
-    }
+    if (video && !video.isConnected) unmount();
 
     // The site re-rendered and threw the frame out (navigation inside a single-page app).
     if (!frame.isConnected) reattach();
@@ -1364,23 +1901,12 @@
   }, 250);
 
   function teardown() {
+    if (signal.aborted) return;
+    lifetime.abort();
     clearInterval(tick);
-    cancelAnimationFrame(paintRequest);
-    paintRequest = 0;
-
-    if (box) box.removeEventListener('pointermove', wake, true);
-    for (const type of MEDIA_EVENTS) {
-      document.removeEventListener(type, onMedia, true);
-    }
-    document.removeEventListener('pointerdown', onPointerDown, true);
-    document.removeEventListener('keydown', onKeyDown, true);
-    document.removeEventListener('pointermove', onPointerMove, true);
-    document.removeEventListener('scroll', followPlayer, true);
-    window.removeEventListener('message', onMessage);
+    unmount();
 
     frame.remove();
-    caption.remove();
-    creditLink.remove();
     strip.remove();
     for (const badge of badges.values()) badge.remove();
     for (const ring of rings.values()) ring.remove();
@@ -1394,10 +1920,8 @@
     positioned.clear();
     known = new Set();
     cues = null;
-    links = null;
+    playerCredits.setEntries(null);
     heat = null;
-    video = null;
-    box = null;
     seekBarEl = null;
     clicked = null;
     viewed = null;
@@ -1410,13 +1934,11 @@
   function reattach() {
     const v = video && video.isConnected ? video : playingVideo();
     if (v) {
-      box = null;
       mount(v);
       return;
     }
 
-    video = null;
-    box = null;
+    unmount();
     moveTo(document.body);
 
     floatingTop = floatTop();
@@ -1430,6 +1952,7 @@
 
   window.__jgSync = {
     show() {
+      if (signal.aborted) return;
       frame.style.display = '';
       if (!frame.isConnected) reattach();
     },
