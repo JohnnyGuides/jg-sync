@@ -2869,8 +2869,11 @@ const SITES = {
 
 const site = () => {
   try {
-    const hostname = new URL(hostOrigin).hostname.replace(/^www\./, '');
-    return SITES[hostname] || 'jg';
+    const hostname = new URL(hostOrigin).hostname;
+    for (const [domain, prefix] of Object.entries(SITES)) {
+      if (hostname === domain || hostname.endsWith('.' + domain)) return prefix;
+    }
+    return 'jg';
   } catch {
     return 'jg';
   }
@@ -3039,6 +3042,21 @@ let maskFor = null;
 let maskLoaded = false;
 let maskReady = false;
 const subtitleRequests = previewSlot();
+async function captionFile(file, signal) {
+  for (const delay of [0, 500, 1500]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    if (signal.aborted) return null;
+    try {
+      const { res, data } = await request('/sync/subtitles/' + encodeURIComponent(file), {}, signal, 6000, false);
+      if (res.ok) return data;
+      if (res.status < 500 && res.status !== 408 && res.status !== 429) return null;
+    } catch {
+      // Network failures and timeouts can recover while the same track is selected.
+    }
+  }
+  return null;
+}
+
 async function sendSubs(force = false) {
   const lang = activeSubLang();
   const file = lang ? entry.subs[lang] : null;
@@ -3074,9 +3092,12 @@ async function sendSubs(force = false) {
     .then(r => r.ok ? r.json() : null)
     .catch(() => null);
   try {
-    const response = await fetch('/sync/subtitles/' + encodeURIComponent(file), { signal });
-    const vtt = response.ok ? await response.text() : '';
+    const vtt = await captionFile(file, signal);
     if (signal.aborted) return;
+    if (vtt === null) {
+      subsFor = maskFor = null;
+      return;
+    }
     const cues = parseVtt(vtt);
     post({ type: 'subs', cues });
     if (!layout || !cues.length) return;
