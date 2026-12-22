@@ -1956,6 +1956,7 @@ let replacePlace = savedChoice('jg.subReplacePlace', captionPlaces, 'bottom');
 let scripts = null;
 let entry = null;
 let creditMetadata = null;
+let creditPicture = 0;
 let setupFor = '';
 
 // Handy's server time minus ours, in ms.
@@ -2263,6 +2264,57 @@ function handleConnectFailure(e, detectVendor) {
   open = true;
 }
 
+async function claimDevice(credential, detectVendor, signal, live) {
+  if (usage) usage.toy = device;
+  await claimControl(credential, live);
+  live();
+  if (device !== 'handy') return;
+
+  // A saved Handy may still be playing while its connection is checked.
+  if (!detectVendor && store.get(deviceKey()) === credential) moving = true;
+  const status = await handy('/connected', null, credential, false, signal).catch((e) => {
+    if (detectVendor && e.offline) return null;
+    throw e;
+  });
+  live();
+
+  if (status !== null && typeof status.connected !== 'boolean') throw new Error('Handy returned an invalid connection status.');
+  if (status?.connected === true) return;
+  if (!detectVendor) throw Object.assign(new Error('offline'), { offline: true });
+
+  releaseControl?.();
+  device = 'autoblow';
+  if (usage) usage.toy = device;
+  await claimControl(credential, live);
+}
+
+async function initializeDevice(credential, signal, live, connectionId) {
+  if (device === 'autoblow') {
+    const next = new AutoblowDevice(credential, request);
+    if (!autoblow) autoblow = next;
+    await next.connect(signal);
+    live();
+    autoblow = next;
+    moving = false;
+    return;
+  }
+
+  moving = true;
+  await syncClock(signal);
+  live();
+  await handy('/mode', { mode: 1 }, credential);
+  live();
+
+  try {
+    await halt(credential);
+  } catch (e) {
+    if (connectionId === conn) stopUnconfirmed = true;
+    throw e;
+  }
+  live();
+  await applyStroke(credential);
+}
+
 // conn goes up on disconnect or a newer connect. An older attempt sees that and gives up.
 async function connect({ manual = false, detectVendor = false } = {}) {
   connectionWasManual = manual;
@@ -2277,11 +2329,11 @@ async function connect({ manual = false, detectVendor = false } = {}) {
     render();
     return;
   }
-  const c = ++conn;
-  const k = key;
+  const connectionId = ++conn;
+  const credential = key;
   const signal = ctl.signal;
   const live = () => {
-    if (c !== conn) throw Object.assign(new Error('cancelled'), { cancelled: true });
+    if (connectionId !== conn) throw Object.assign(new Error('cancelled'), { cancelled: true });
   };
 
   phase = 'connecting';
@@ -2289,63 +2341,13 @@ async function connect({ manual = false, detectVendor = false } = {}) {
   serviceIssue = '';
   render();
   try {
-    if (usage) usage.toy = device;
-
-    await claimControl(k, live);
+    await claimDevice(credential, detectVendor, signal, live);
     live();
-
-    if (device === 'handy') {
-      // A saved Handy may still be playing while its connection is checked.
-      if (!detectVendor && store.get(deviceKey()) === k) moving = true;
-      const status = await handy('/connected', null, k, false, signal).catch((e) => {
-        if (detectVendor && e.offline) return null;
-        throw e;
-      });
-      live();
-
-      if (status !== null && typeof status.connected !== 'boolean') throw new Error('Handy returned an invalid connection status.');
-      if (status?.connected !== true) {
-        if (!detectVendor) throw Object.assign(new Error('offline'), { offline: true });
-        releaseControl?.();
-        device = 'autoblow';
-        if (usage) usage.toy = device;
-        await claimControl(k, live);
-        live();
-      }
-    }
-
-    if (device === 'autoblow') {
-      const next = new AutoblowDevice(k, request);
-      if (!autoblow) autoblow = next;
-      await next.connect(signal);
-      live();
-      autoblow = next;
-      moving = false;
-    } else {
-      moving = true;
-
-      await syncClock(signal);
-      live();
-
-      await handy('/mode', { mode: 1 }, k);
-      live();
-
-      try {
-        await halt(k);
-      } catch (e) {
-        if (c === conn) stopUnconfirmed = true;
-        throw e;
-      }
-      live();
-
-      await applyStroke(k);
-      live();
-    }
-
-    finishConnect(k, manual);
+    await initializeDevice(credential, signal, live, connectionId);
+    live();
+    finishConnect(credential, manual);
   } catch (e) {
-    if (c !== conn) return;
-
+    if (connectionId !== conn) return;
     handleConnectFailure(e, detectVendor);
   }
 
@@ -2462,41 +2464,29 @@ async function uploadToHandy(v, signal, live, attempt) {
   return upload.data.url;
 }
 
-async function setup(g, signal, attempt) {
-  if (!entry || setupFor === variant()) return;
+async function setupAutoblow(signal, live, attempt) {
+  attempt.stage = 'Script download';
+  const { res, data } = await request(scriptUrl(), {}, signal);
+  live();
+  if (!res.ok || !Array.isArray(data.actions)) throw new Error('Script file missing.');
 
-  const v = variant();
-  const k = key;
-  const live = () => {
-    if (g !== gen || signal.aborted) throw new Error('cancelled');
-  };
+  // speed, Inverse and range all go into the script itself
+  const actions = data.actions.map((action) => ({
+    at: Math.round(action.at / host$.rate),
+    pos: strokeMin + (inverse ? 100 - action.pos : action.pos) * (strokeMax - strokeMin) / 100,
+  }));
+  attempt.stage = 'Device setup';
+  await autoblow.prepare({ actions }, signal);
+}
 
-  if (device === 'autoblow') {
-    attempt.stage = 'Script download';
-    const { res, data } = await request(scriptUrl(), {}, signal);
-    live();
-    if (!res.ok || !Array.isArray(data.actions)) throw new Error('Script file missing.');
-
-    // speed, Inverse and range all go into the script itself
-    const actions = data.actions.map((action) => ({
-      at: Math.round(action.at / host$.rate),
-      pos: strokeMin + (inverse ? 100 - action.pos : action.pos) * (strokeMax - strokeMin) / 100,
-    }));
-    attempt.stage = 'Device setup';
-    await autoblow.prepare({ actions }, signal);
-    live();
-
-    setupFor = v;
-    return;
-  }
-
-  const cached = ss.get('jg.url.' + v);
-  let url = cached || await uploadToHandy(v, signal, live, attempt);
+async function setupHandy(variantName, credential, signal, live, attempt) {
+  const cached = ss.get('jg.url.' + variantName);
+  let url = cached || await uploadToHandy(variantName, signal, live, attempt);
   live();
 
   attempt.stage = cached ? 'Device setup (cached script)' : 'Device setup';
   try {
-    await handy('/hssp/setup', { url }, k, false, signal);
+    await handy('/hssp/setup', { url }, credential, false, signal);
   } catch (e) {
     live();
     // Handy doesn't say when a hosted script has expired. Check that the cached url is
@@ -2511,15 +2501,27 @@ async function setup(g, signal, attempt) {
     live();
     if (!missing) throw e;
 
-    ss.set('jg.url.' + v, null);
-    url = await uploadToHandy(v, signal, live, attempt);
+    ss.set('jg.url.' + variantName, null);
+    url = await uploadToHandy(variantName, signal, live, attempt);
     live();
     attempt.stage = 'Device setup';
-    await handy('/hssp/setup', { url }, k, false, signal);
+    await handy('/hssp/setup', { url }, credential, false, signal);
   }
+}
 
+async function setup(g, signal, attempt) {
+  if (!entry || setupFor === variant()) return;
+
+  const variantName = variant();
+  const credential = key;
+  const live = () => {
+    if (g !== gen || signal.aborted) throw new Error('cancelled');
+  };
+
+  if (device === 'autoblow') await setupAutoblow(signal, live, attempt);
+  else await setupHandy(variantName, credential, signal, live, attempt);
   live();
-  setupFor = v;
+  setupFor = variantName;
 }
 
 // The toy follows the video. Commands go through one queue, and a newer drive() makes the
@@ -2533,107 +2535,111 @@ const hostNow = (at) => {
 };
 
 function drive() {
-  const want = wanted();
-  const g = ++gen;
+  const shouldPlay = wanted();
+  const generation = ++gen;
 
-  // also cancels downloads from before any play was sent
-  if (!want && phase === 'ready') cancel();
+  // Also cancel downloads from before any play was sent.
+  if (!shouldPlay && phase === 'ready') cancel();
+  queue(() => syncPlayback(generation, shouldPlay));
+}
 
-  queue(async () => {
-    if (g !== gen) return;
+async function syncPlayback(generation, shouldPlay) {
+  if (generation !== gen) return;
 
-    const attempt = { mode: scriptMode(), stage: 'Stop playback' };
-    let sent = false;
-    try {
-      if (!want) {
-        if (moving && key && phase === 'ready') {
-          await halt();
-          error = '';
-        }
-        return;
+  const attempt = { mode: scriptMode(), stage: 'Stop playback' };
+  let playSent = false;
+  try {
+    if (!shouldPlay) {
+      if (moving && key && phase === 'ready') {
+        await halt();
+        error = '';
       }
-
-      if (setupFor !== variant()) {
-        if (moving) await halt();
-        if (g !== gen) return;
-        noteReportEvent('Preparing ' + attempt.mode + ' script');
-        await setup(g, ctl.signal, attempt);
-      }
-      if (g !== gen) return;
-
-      // video time and server time are taken at the same moment, before the request
-      // (else the request's own latency looks like drift)
-      const at = Date.now();
-      const t = hostNow(at);
-      const rate = host$.rate;
-      const off = offsetMs;
-      const start = Math.round(t * 1000 - off);
-
-      // No drift checks against the old play while this one is pending.
-      moving = true;
-      sent = true;
-      playing = false;
-
-      // Not abortable. A play that's already out can't be taken back, and a stop shouldn't overtake it.
-      attempt.stage = 'Start playback';
-      if (device === 'autoblow') {
-        await autoblow.play(Math.max(0, Math.round(start / rate)));
-      } else {
-        const play = {
-          start_time: Math.max(0, start),
-          server_time: Math.round(at + clock),
-          playback_rate: rate,
-          loop: false,
-        };
-        await handy('/hssp/play', play, key, true);
-      }
-
-      playing = true;
-      playT = t;
-      playAt = at;
-      playRate = rate;
-      playClamped = start < 0;
-      playOffset = off;
-      error = '';
-    } catch (e) {
-      playing = false;
-      // a newer command took over and will report
-      if (g !== gen) return;
-      lastSyncFailure = attempt;
-      noteReportEvent('Sync failed: ' + attempt.mode + ' / ' + attempt.stage);
-
-      if (e.service || e.offline) {
-        await failService(e);
-
-        // a play that timed out can still reach the toy after our stop. stop again in 5 s
-        const k = key;
-        if (sent && e.service === 'unavailable') {
-          setTimeout(() => {
-            queue(() => (held && k && k === key ? halt(k) : null)).catch(() => {});
-          }, 5000);
-        }
-      } else {
-        error = e.message;
-        open = true;
-
-        let code = 'play';
-        if (/Script file missing/.test(e.message)) code = 'script';
-        else if (/prepare the script/.test(e.message)) code = 'setup';
-        fault(code);
-
-        // the previous play may still be running, don't show an error over a moving toy
-        if (moving && key) {
-          try {
-            await halt();
-          } catch {
-            stopUnconfirmed = true;
-          }
-        }
-      }
-    } finally {
-      render();
+      return;
     }
-  });
+
+    if (setupFor !== variant()) {
+      if (moving) await halt();
+      if (generation !== gen) return;
+      noteReportEvent('Preparing ' + attempt.mode + ' script');
+      await setup(generation, ctl.signal, attempt);
+    }
+    if (generation !== gen) return;
+
+    const position = playbackPosition();
+    playSent = true;
+    await startPlayback(attempt, position);
+
+    playing = true;
+    playT = position.time;
+    playAt = position.at;
+    playRate = position.rate;
+    playClamped = position.start < 0;
+    playOffset = position.offset;
+    error = '';
+  } catch (e) {
+    playing = false;
+    if (generation === gen) await handlePlaybackFailure(e, attempt, playSent);
+  } finally {
+    render();
+  }
+}
+
+// Use the same instant for video and server time so request latency doesn't look like drift.
+function playbackPosition() {
+  const at = Date.now();
+  const time = hostNow(at);
+  const rate = host$.rate;
+  const offset = offsetMs;
+  return { at, time, rate, offset, start: Math.round(time * 1000 - offset) };
+}
+
+// A stop must never overtake a play already sent, so this request isn't abortable.
+function startPlayback(attempt, { at, start, rate }) {
+  moving = true;
+  playing = false;
+  attempt.stage = 'Start playback';
+  if (device === 'autoblow') return autoblow.play(Math.max(0, Math.round(start / rate)));
+
+  return handy('/hssp/play', {
+    start_time: Math.max(0, start),
+    server_time: Math.round(at + clock),
+    playback_rate: rate,
+    loop: false,
+  }, key, true);
+}
+
+async function handlePlaybackFailure(e, attempt, playSent) {
+  lastSyncFailure = attempt;
+  noteReportEvent('Sync failed: ' + attempt.mode + ' / ' + attempt.stage);
+
+  if (e.service || e.offline) {
+    await failService(e);
+
+    // A timed-out play can still reach the toy after our stop. Stop again in 5 s.
+    const credential = key;
+    if (playSent && e.service === 'unavailable') {
+      setTimeout(() => {
+        queue(() => (held && credential && credential === key ? halt(credential) : null)).catch(() => {});
+      }, 5000);
+    }
+    return;
+  }
+
+  error = e.message;
+  open = true;
+
+  let code = 'play';
+  if (/Script file missing/.test(e.message)) code = 'script';
+  else if (/prepare the script/.test(e.message)) code = 'setup';
+  fault(code);
+
+  // The previous play may still be running. Stop it before showing the error.
+  if (!moving || !key) return;
+  try {
+    await halt();
+  } catch {
+    stopUnconfirmed = true;
+  }
 }
 
 async function failService(e) {
@@ -2794,6 +2800,7 @@ function reconcileHostPresentation(m, { prev, prevAt, expected, changed }, previ
     post({ type: 'look', look: shownLook() });
     render();
   }
+  if (changed || captionMask !== previous.hadCaptionMask) sendCredits();
   if (prev.paused || changed) pauseForUsage();
   if (playerCredits !== previous.hadPlayerCredits) {
     showCredit();
@@ -2917,7 +2924,12 @@ function pickScript() {
     || own(host$.postId);
 
   if (next !== entry) {
-    if (next?.file !== entry?.file) creditMetadata = null;
+    if (next?.file !== entry?.file) {
+      creditMetadata = null;
+      // A host can replace its video under the same post ID while the script is loading.
+      // Keep the attribution but bind its measured rectangles to the selected picture.
+      creditPicture = next ? captionMask : 0;
+    }
     entry = next;
     if (usage && entry) {
       usage.script_found = true;
@@ -3042,6 +3054,24 @@ let maskFor = null;
 let maskLoaded = false;
 let maskReady = false;
 const subtitleRequests = previewSlot();
+function beginSubtitleRequest(file, maskKey, lang) {
+  const request = subtitleRequests.replace(Boolean(file));
+  captionDragging = false;
+  subsFor = file;
+  maskFor = maskKey;
+  maskLoaded = maskReady = false;
+  post({ type: 'subs', cues: null });
+  if (!file) return null;
+  post({ type: 'look', look: shownLook() });
+
+  if (usage) {
+    usage.subs_on = true;
+    usage.subs_lang = lang;
+    usage.subs_pos = usageCaptionPlace();
+  }
+  return request;
+}
+
 async function captionFile(file, signal) {
   for (const delay of [0, 500, 1500]) {
     if (delay) await new Promise(resolve => setTimeout(resolve, delay));
@@ -3072,21 +3102,8 @@ async function sendSubs(force = false) {
     return;
   }
 
-  const request = subtitleRequests.replace(Boolean(file));
-  captionDragging = false;
-  subsFor = file;
-  maskFor = maskKey;
-  maskLoaded = maskReady = false;
-  post({ type: 'subs', cues: null });
-  if (!file) return;
-  post({ type: 'look', look: shownLook() });
-
-  if (usage) {
-    usage.subs_on = true;
-    usage.subs_lang = lang;
-    usage.subs_pos = usageCaptionPlace();
-  }
-
+  const request = beginSubtitleRequest(file, maskKey, lang);
+  if (!request) return;
   const { signal } = request;
   const layout = mask && fetch('/sync/subtitle-layout/' + mask, { signal })
     .then(r => r.ok ? r.json() : null)
@@ -3106,7 +3123,7 @@ async function sendSubs(force = false) {
     maskLoaded = true;
     post({ type: 'subs', cues, burnedLayout: data.cues, burnedDuration: data.durationMs, mediaId, postId, captionMask: version });
   } catch {
-    // Captions are optional; failed downloads leave the overlay cleared.
+    // Failed caption downloads leave the overlay cleared.
   } finally {
     subtitleRequests.finish(request);
   }
@@ -3129,7 +3146,7 @@ function sendCredits() {
   const listed = Array.isArray(meta?.credits) ? meta.credits : [];
   const entries = listed
     .filter((credit) => credit && Array.isArray(credit.roles) && typeof credit.title === 'string')
-    .map(({ title, roles, url, shown }) => {
+    .map(({ title, roles, url, shown, replacement }) => {
       const people = roles.filter((role) => role && typeof role.role === 'string' && typeof role.by === 'string');
       const lines = people.map(({ role, by }) => role + ' by ' + by);
       const scriptRole = people.findIndex(({ role }) => role === 'Script');
@@ -3137,6 +3154,7 @@ function sendCredits() {
         title,
         label: lines[scriptRole] || lines[0] || title,
         roles: lines,
+        ...(playerCredits && captionMask && captionMask === creditPicture && replacement ? { replacement } : {}),
         url: typeof url === 'string' && /^https:\/\/[^\s"<>]+$/.test(url) ? url : '',
         shown: Array.isArray(shown) ? shown.filter((range) => Array.isArray(range)
           && Number.isFinite(range[0]) && Number.isFinite(range[1]) && range[0] >= 0 && range[1] > range[0]) : null,
@@ -3149,7 +3167,7 @@ function sendCredits() {
     entries.push({ title: meta.description, description: meta.description });
   }
   if (entry?.author) entries.unshift({ title: 'Script by ' + entry.author, author: entry.author, url: entry.source });
-  post({ type: 'credits', links, entries });
+  post({ type: 'credits', links, entries, captionMask, postId: host$.postId, mediaId: host$.mediaId });
 
   renderCreditList(entries);
 }
@@ -3371,8 +3389,14 @@ function renderScript() {
 }
 
 function renderSubtitles() {
-  const captions = $('captionCard');
   const available = langs();
+  renderCaptionCard(available);
+  renderLanguageChoices(available);
+  renderCaptionStyle();
+}
+
+function renderCaptionCard(available) {
+  const captions = $('captionCard');
   const choosingUsage = awaitingUsageChoice();
   const hasCaptions = available.length > 0 && !choosingUsage;
   const hasCredits = !playerCredits && $('creditsList').childElementCount > 0 && !choosingUsage;
@@ -3397,7 +3421,9 @@ function renderSubtitles() {
   deck.hidden = !showDeck;
   reveal(captions, captionOpen);
   if (returnToSync && open) animateIn(deck);
+}
 
+function renderLanguageChoices(available) {
   const choices = $('captionChoices');
   const active = activeSubLang(available);
   const languageList = available.join();
@@ -3412,7 +3438,9 @@ function renderSubtitles() {
     }));
   }
   for (const button of choices.children) button.setAttribute('aria-pressed', String(button.dataset.lang === active));
+}
 
+function renderCaptionStyle() {
   const colour = $('subColor');
   colour.value = look.color;
   colour.parentElement.style.setProperty('--subtitle-colour', look.color);
@@ -3443,18 +3471,7 @@ function renderSubtitles() {
   pressOnly('subPlace', placement);
 }
 
-function render() {
-  renderLabel();
-  reveal($('card'), open);
-
-  // A key that never connected keeps the key form up, also while connecting and after an error.
-  const fresh = store.get(deviceKey()) !== key;
-  let needKey = phase === 'connect' || fresh && (phase === 'connecting' || phase === 'error');
-
-  // A card that is fading out keeps showing what it had. reveal() renders again once it's gone.
-  const card = $('card');
-  if (!open && !card.hidden) needKey = !$('connect').hidden;
-
+function renderCardScreens(card, needKey) {
   const connecting = phase === 'connecting';
   $('go').setAttribute('aria-busy', String(connecting));
   $('go').disabled = connecting || serviceStopping;
@@ -3466,9 +3483,10 @@ function render() {
   const usagePrompt = $('usagePrompt');
   const showUsagePrompt = awaitingUsageChoice();
   const usageScreenChanged = showUsagePrompt === usagePrompt.hidden;
-  const arriving = showUsagePrompt ? usagePrompt : needKey ? $('connect') : $('status');
+  let arriving = usagePrompt;
+  if (!showUsagePrompt) arriving = needKey ? $('connect') : $('status');
   swapping = (arriving.hidden || usageScreenChanged) && $('troubleshooting').hidden && card.classList.contains('in');
-  const swapped = swapping;
+  const incoming = swapping ? arriving : null;
 
   $('connect').hidden = !needKey;
   $('status').hidden = needKey;
@@ -3476,6 +3494,21 @@ function render() {
   usagePrompt.hidden = !showUsagePrompt;
   $('panelControls').hidden = showUsagePrompt || !$('troubleshooting').hidden;
   slide(recovery, canDisconnect);
+  return incoming;
+}
+
+function render() {
+  renderLabel();
+  const card = $('card');
+  reveal(card, open);
+
+  // A key that never connected keeps the key form up, also while connecting and after an error.
+  const fresh = store.get(deviceKey()) !== key;
+  let needKey = phase === 'connect' || fresh && (phase === 'connecting' || phase === 'error');
+
+  // A card that is fading out keeps showing what it had. reveal() renders again once it's gone.
+  if (!open && !card.hidden) needKey = !$('connect').hidden;
+  const incoming = renderCardScreens(card, needKey);
 
   if (drawerOpen && (!open || needKey || !$('troubleshooting').hidden)) {
     drawerOpen = false;
@@ -3495,7 +3528,7 @@ function render() {
   unfold($('badgeRows'), marks === 'on');
 
   swapping = false;
-  if (swapped) animateIn(arriving);
+  if (incoming) animateIn(incoming);
 
   size();
 }
@@ -3540,6 +3573,45 @@ function animateText(el, text) {
 // true while render() swaps the key form and the connected card, which animates as one
 let swapping = false;
 
+// Collapsed margins can leave extra space after the row's height is removed.
+// Measure the card both ways and offset the remainder with a negative top margin.
+function measureSlide(el, card) {
+  const inline = { top: el.style.marginTop, bottom: el.style.marginBottom };
+  const maxHeight = card.style.maxHeight;
+  const cardHeight = () => card.getBoundingClientRect().height;
+  card.style.maxHeight = 'none';
+
+  el.hidden = true;
+  const withoutRow = cardHeight();
+
+  el.hidden = false;
+  const withRow = cardHeight();
+  const height = el.offsetHeight;
+  const style = getComputedStyle(el);
+  const open = {
+    marginTop: style.marginTop,
+    marginBottom: style.marginBottom,
+    clipPath: 'inset(0 0 0 0)',
+    opacity: 1,
+  };
+
+  el.style.marginTop = '0';
+  el.style.marginBottom = -height + 'px';
+  const remainingMargin = cardHeight() - withoutRow;
+
+  el.style.marginTop = inline.top;
+  el.style.marginBottom = inline.bottom;
+  card.style.maxHeight = maxHeight;
+
+  const shut = {
+    marginTop: -remainingMargin + 'px',
+    marginBottom: -height + 'px',
+    clipPath: `inset(0 0 ${height}px 0)`,
+    opacity: 0,
+  };
+  return { open, shut, grows: withRow - withoutRow };
+}
+
 // Rows and sections slide open and shut: the bottom margin pulls whatever comes after over the
 // element while it is clipped away and fades. One sliding shut keeps its place until it has closed.
 function slide(el, show) {
@@ -3561,45 +3633,7 @@ function slide(el, show) {
     return;
   }
 
-  // Pulling the bottom margin in by the element's height takes its box out of the layout.
-  // What is then still left of it are margins that merged with its neighbours' (a first row's
-  // top margin, say). The card is measured with and without the element to find those px,
-  // and a negative top margin takes them out.
-  const inline = { top: el.style.marginTop, bottom: el.style.marginBottom };
-  const maxHeight = card.style.maxHeight;
-  const cardHeight = () => card.getBoundingClientRect().height;
-  card.style.maxHeight = 'none';
-
-  el.hidden = true;
-  const without = cardHeight();
-
-  el.hidden = false;
-  const withIt = cardHeight();
-  const height = el.offsetHeight;
-  const style = getComputedStyle(el);
-  const open = {
-    marginTop: style.marginTop,
-    marginBottom: style.marginBottom,
-    clipPath: 'inset(0 0 0 0)',
-    opacity: 1,
-  };
-
-  el.style.marginTop = '0';
-  el.style.marginBottom = -height + 'px';
-  const rest = cardHeight() - without;
-
-  el.style.marginTop = inline.top;
-  el.style.marginBottom = inline.bottom;
-  card.style.maxHeight = maxHeight;
-
-  const shut = {
-    marginTop: -rest + 'px',
-    marginBottom: -height + 'px',
-    clipPath: `inset(0 0 ${height}px 0)`,
-    opacity: 0,
-  };
-
-  const grows = withIt - without;
+  const { open, shut, grows } = measureSlide(el, card);
   if (show) reserve(0, grows);
 
   const animation = el.animate(show ? [shut, open] : [open, shut], {
@@ -3703,6 +3737,32 @@ const coarse = matchMedia('(pointer:coarse)').matches;
 // two cards next to each other, plus the gap and the padding
 const SIDE_W = 2 * 264 + 8 + 16;
 
+function showSideDrawer(drawer, fold, card, deck) {
+  fold.classList.remove('open');
+  if (drawer.parentNode !== deck) {
+    drawer.hidden = true;
+    drawer.classList.add('card', 'glass', 'anim');
+    deck.prepend(drawer);
+  }
+  drawer.style.maxHeight = card.style.maxHeight;
+  reveal(drawer, true);
+}
+
+function returnDrawerToCard(drawer, fold) {
+  if (drawerOpen) {
+    putBack();
+    fold.classList.add('open');
+    return;
+  }
+
+  // closing: let it fade out first, then it goes back into the card
+  reveal(drawer, false);
+  clearTimeout(drawer._back);
+  drawer._back = setTimeout(() => {
+    if (!drawerOpen) putBack();
+  }, 260);
+}
+
 function place() {
   const drawer = $('drawer');
   const fold = $('drawerFold');
@@ -3721,34 +3781,8 @@ function place() {
   $('gear').setAttribute('aria-expanded', String(drawerOpen));
   drawer.inert = !drawerOpen;
 
-  if (side && drawerOpen) {
-    // beside the card, looking like a second card
-    fold.classList.remove('open');
-    if (drawer.parentNode !== deck) {
-      drawer.hidden = true;
-      drawer.classList.add('card', 'glass', 'anim');
-      deck.prepend(drawer);
-    }
-    drawer.style.maxHeight = card.style.maxHeight;
-    reveal(drawer, true);
-    return;
-  }
-
-  if (drawer.parentNode === deck) {
-    if (drawerOpen) {
-      putBack();
-      fold.classList.add('open');
-      return;
-    }
-
-    // closing: let it fade out first, then it goes back into the card
-    reveal(drawer, false);
-    clearTimeout(drawer._back);
-    drawer._back = setTimeout(() => {
-      if (!drawerOpen) putBack();
-    }, 260);
-    return;
-  }
+  if (side && drawerOpen) return showSideDrawer(drawer, fold, card, deck);
+  if (drawer.parentNode === deck) return returnDrawerToCard(drawer, fold);
 
   fold.classList.toggle('open', drawerOpen);
   if (drawerOpen) {
@@ -3904,6 +3938,41 @@ const askShared = () => {
   }, () => false);
 };
 
+function enableSharing(settings) {
+  asking = true;
+  render();
+
+  askShared().then((granted) => {
+    asking = false;
+    if (granted) {
+      noShare.set(false);
+      for (const [name, value] of settings) {
+        if (value != null) store.set(name, value);
+      }
+      if (key) store.set(deviceKey(), key);
+      say($('settingsErr'), '');
+    } else {
+      say($('settingsErr'), 'Access wasn’t granted. Settings won’t be saved across sites.');
+    }
+    render();
+  });
+}
+
+function disableSharing() {
+  try {
+    document.cookie = `jg_key=; Max-Age=0; ${COOKIE_SCOPE}`;
+    document.cookie = `jg_autoblow=; Max-Age=0; ${COOKIE_SCOPE}`;
+  } catch {}
+
+  const saved = noShare.set(true);
+  shared = false;
+  error = saved ? '' : 'Sharing is off for this panel. Your browser couldn’t save this choice.';
+
+  // this site's own copy
+  if (key) store.set(deviceKey(), key);
+  render();
+}
+
 // On: ask the browser (it may prompt), then copy the settings and the key into the shared cookies.
 // Off: delete the shared key. The other sites forget it, this one keeps its own copy.
 $('share').onclick = (e) => {
@@ -3918,41 +3987,8 @@ $('share').onclick = (e) => {
   ];
   const settings = names.map((name) => ['jg.' + name, store.get('jg.' + name)]);
 
-  if (choice === 'on' && !shared && !asking) {
-    asking = true;
-    render();
-
-    askShared().then((granted) => {
-      asking = false;
-
-      if (granted) {
-        noShare.set(false);
-        for (const [name, value] of settings) {
-          if (value != null) store.set(name, value);
-        }
-        if (key) store.set(deviceKey(), key);
-        say($('settingsErr'), '');
-      } else {
-        say($('settingsErr'), 'Access wasn’t granted. Settings won’t be saved across sites.');
-      }
-      render();
-    });
-  }
-
-  if (choice === 'off') {
-    try {
-      document.cookie = `jg_key=; Max-Age=0; ${COOKIE_SCOPE}`;
-      document.cookie = `jg_autoblow=; Max-Age=0; ${COOKIE_SCOPE}`;
-    } catch {}
-
-    const saved = noShare.set(true);
-    shared = false;
-    error = saved ? '' : 'Sharing is off for this panel. Your browser couldn’t save this choice.';
-
-    // this site's own copy
-    if (key) store.set(deviceKey(), key);
-    render();
-  }
+  if (choice === 'on' && !shared && !asking) enableSharing(settings);
+  if (choice === 'off') disableSharing();
 };
 
 $('retry').onclick = () => {

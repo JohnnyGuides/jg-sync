@@ -232,28 +232,8 @@
   // How far the frame sits from the player's right edge. dodge() moves it.
   let inset = 6;
 
-  // Puts the frame in the player's top right corner. Popped out it is placed against the
-  // page instead, on that same corner, so it still scrolls along with the player.
-  const placeFrame = () => {
-    if (touch || !inPlayer()) return;
-
-    const tooTall = frame.offsetHeight > playerRoom();
-
-    // Once out it stays out until the card closes, so it doesn't flip while the card changes height.
-    const out = canPopOut && !document.fullscreenElement && (tooTall || (poppedOut() && panelOpen));
-
-    if (!out) {
-      frame.removeAttribute('popover');
-      Object.assign(frame.style, {
-        position: 'absolute',
-        top: '6px',
-        right: inset + 'px',
-        bottom: '',
-        left: '',
-      });
-      return;
-    }
-
+  // Popped out, the frame follows the same player corner in page coordinates.
+  const placePopover = () => {
     if (!poppedOut()) {
       frame.popover = 'manual';
       frame.showPopover();
@@ -273,6 +253,25 @@
       right: right + 'px',
       bottom: 'auto',
       left: 'auto',
+    });
+  };
+
+  const placeFrame = () => {
+    if (touch || !inPlayer()) return;
+
+    const tooTall = frame.offsetHeight > playerRoom();
+
+    // Once out it stays out until the card closes, so it doesn't flip while the card changes height.
+    const out = canPopOut && !document.fullscreenElement && (tooTall || (poppedOut() && panelOpen));
+    if (out) return placePopover();
+
+    frame.removeAttribute('popover');
+    Object.assign(frame.style, {
+      position: 'absolute',
+      top: '6px',
+      right: inset + 'px',
+      bottom: '',
+      left: '',
     });
   };
 
@@ -421,9 +420,13 @@
   const captionText = caption.appendChild(document.createElement('span'));
   let captionDrag = null;
 
-  const playerCredits = createPlayerCredits(touch);
+  const creditSurface = {
+    background: 'rgba(22,22,24,.92)',
+    border: '1px solid rgba(255,255,255,.3)',
+    boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.35)',
+  };
 
-  function createPlayerCredits(touch, onToggle) {
+  function createCreditControls(touch) {
     const inset = touch ? '8px' : '14px';
     const controls = document.createElement('div');
     controls.className = 'jg-sync-credits';
@@ -440,15 +443,13 @@
       font: '13px/1.35 system-ui, sans-serif',
       color: '#f1efe8',
     });
+    return controls;
+  }
 
-    const surface = {
-      background: 'rgba(22,22,24,.92)',
-      border: '1px solid rgba(255,255,255,.3)',
-      boxShadow: '0 0 0 1px rgba(0,0,0,.5), 0 2px 6px rgba(0,0,0,.35)',
-    };
+  function createCreditBadge(touch) {
     const badge = document.createElement('div');
     badge.className = 'jg-sync-credit-badge';
-    Object.assign(badge.style, surface, {
+    Object.assign(badge.style, creditSurface, {
       display: 'flex',
       flexShrink: '0',
       alignItems: 'center',
@@ -466,7 +467,10 @@
       whiteSpace: 'pre-line',
       overflowWrap: 'anywhere',
     });
+    return badge;
+  }
 
+  function createCreditButton() {
     const button = document.createElement('button');
     button.type = 'button';
     button.setAttribute('aria-expanded', 'false');
@@ -480,18 +484,17 @@
       background: 'transparent',
       cursor: 'pointer',
     });
+    return button;
+  }
 
-    const text = document.createElement('div');
-    text.className = 'jg-sync-credit-text';
-    Object.assign(text.style, { position: 'relative', pointerEvents: 'none', minWidth: '0' });
-
+  function createCreditList() {
     const list = document.createElement('div');
     list.className = 'jg-sync-credit-list';
     list.tabIndex = 0;
     list.setAttribute('aria-label', 'Credits');
     list.hidden = true;
     list.inert = true;
-    Object.assign(list.style, surface, {
+    Object.assign(list.style, creditSurface, {
       borderRadius: '12px',
       marginTop: '7px',
       padding: '10px 12px',
@@ -506,78 +509,111 @@
       overscrollBehavior: 'contain',
       overflowWrap: 'anywhere',
     });
-    badge.append(button, text);
-    controls.append(badge, list);
+    return list;
+  }
 
-    let entries = [];
-    let time = 0;
-    let timed = false;
-    let listOpen = false;
-    let listMotion;
-    let resize;
-    let renderedCredit;
+  function sourceLink(url) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    Object.assign(link.style, { color: 'inherit', textDecoration: 'none' });
+    return link;
+  }
 
-    function sourceLink(url) {
-      const link = document.createElement('a');
-      link.href = url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      Object.assign(link.style, { color: 'inherit', textDecoration: 'none' });
-      return link;
-    }
+  function sourceArrow(text = '↗') {
+    const arrow = document.createElement('span');
+    arrow.textContent = text;
+    arrow.setAttribute('aria-hidden', 'true');
+    arrow.style.color = '#a3d8f4';
+    return arrow;
+  }
 
-    function sourceArrow(text = '↗') {
-      const arrow = document.createElement('span');
-      arrow.textContent = text;
-      arrow.setAttribute('aria-hidden', 'true');
-      arrow.style.color = '#a3d8f4';
-      return arrow;
-    }
-
-    function renderEntry(credit, index) {
-      const item = document.createElement('div');
-      item.style.padding = '5px 0';
-      if (index) item.style.borderTop = '1px solid rgba(255, 255, 255, .15)';
-      if (credit.description) {
-        item.textContent = credit.description;
-        item.style.whiteSpace = 'pre-line';
-        return item;
-      }
-
-      const title = document.createElement('strong');
-      title.textContent = credit.title;
-      if (credit.url) {
-        const link = sourceLink(credit.url);
-        Object.assign(link.style, { display: 'flex', justifyContent: 'space-between', gap: '8px' });
-        link.append(title, sourceArrow());
-        item.append(link);
-      } else {
-        item.append(title);
-      }
-      for (const role of credit.roles) {
-        const row = item.appendChild(document.createElement('div'));
-        row.textContent = role;
-      }
+  function renderCreditEntry(credit, index) {
+    const item = document.createElement('div');
+    item.style.padding = '5px 0';
+    if (index) item.style.borderTop = '1px solid rgba(255, 255, 255, .15)';
+    if (credit.description) {
+      item.textContent = credit.description;
+      item.style.whiteSpace = 'pre-line';
       return item;
     }
 
-    function renderBadge(lines, credit) {
-      const script = lines.findIndex((line) => line.startsWith('Script by '));
+    const title = document.createElement('strong');
+    title.textContent = credit.title;
+    if (credit.url) {
+      const link = sourceLink(credit.url);
+      Object.assign(link.style, { display: 'flex', justifyContent: 'space-between', gap: '8px' });
+      link.append(title, sourceArrow());
+      item.append(link);
+    } else {
+      item.append(title);
+    }
+    for (const role of credit.roles) {
+      const row = item.appendChild(document.createElement('div'));
+      row.textContent = role;
+    }
+    return item;
+  }
+
+  class PlayerCredits {
+    constructor(touch, onToggle) {
+      this.element = createCreditControls(touch);
+      this.badge = createCreditBadge(touch);
+      this.button = createCreditButton();
+      this.text = document.createElement('div');
+      this.text.className = 'jg-sync-credit-text';
+      Object.assign(this.text.style, { position: 'relative', pointerEvents: 'none', minWidth: '0' });
+      this.list = createCreditList();
+      this.badge.append(this.button, this.text);
+      this.element.append(this.badge, this.list);
+
+      this.entries = [];
+      this.time = 0;
+      this.timed = false;
+      this.listOpen = false;
+      this.onToggle = onToggle;
+      this.button.onclick = () => this.setOpenFromUser(!this.listOpen);
+      this.element.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || !this.listOpen) return;
+        event.stopPropagation();
+        this.setOpenFromUser(false);
+        this.button.focus();
+      });
+
+      // The player also listens for clicks on its overlay.
+      for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick']) {
+        this.element.addEventListener(type, (event) => event.stopPropagation());
+      }
+    }
+
+    get hasEntries() { return this.entries.length > 0; }
+
+    setEntries(next) {
+      this.entries = next || [];
+      this.timed = this.entries.some((credit) => credit.shown.length);
+      this.list.replaceChildren(...this.entries.map(renderCreditEntry));
+      if (!this.hasEntries) this.setOpen(false);
+    }
+
+    renderBadge(lines, credit) {
+      const { badge, text, button } = this;
+      const scriptIndex = lines.findIndex((line) => line.startsWith('Script by '));
       const rows = lines.map((line) => {
         const row = document.createElement('div');
         row.textContent = line;
         return row;
       });
 
-      badge.style.paddingRight = credit?.url && script < 0 ? '32px' : '12px';
+      badge.style.paddingRight = credit?.url && scriptIndex < 0 ? '32px' : '12px';
       if (credit?.url) {
         const link = sourceLink(credit.url);
         link.style.pointerEvents = 'auto';
-        if (script >= 0) {
+        if (scriptIndex >= 0) {
           const name = document.createElement('u');
-          name.textContent = lines[script].slice('Script by '.length);
+          name.textContent = lines[scriptIndex].slice('Script by '.length);
           link.append(name, sourceArrow('\u00a0↗'));
-          rows[script].replaceChildren('Script by ', link);
+          rows[scriptIndex].replaceChildren('Script by ', link);
         } else {
           Object.assign(link.style, { position: 'absolute', top: '-4px', left: '100%', padding: '4px 6px' });
           link.setAttribute('aria-label', credit.title);
@@ -590,40 +626,42 @@
       text.replaceChildren(...rows);
     }
 
-    function renderAt(ms) {
-      time = ms;
-      const credit = !listOpen && timed
-        ? entries.find((item) => item.shown.some(([start, end]) => start <= ms && ms < end)) ?? null
+    renderAt(ms) {
+      const { badge, text, button } = this;
+      this.time = ms;
+      const credit = !this.listOpen && this.timed
+        ? this.entries.find((item) => item.shown.some(([start, end]) => start <= ms && ms < end)) ?? null
         : null;
-      if (renderedCredit === credit) return;
+      if (this.renderedCredit === credit) return;
 
       const lines = credit?.roles.length ? credit.roles : [credit?.label || 'Credits'];
       const label = lines.join('\n');
       const before = badge.getBoundingClientRect();
-      resize?.cancel();
-      resize = null;
-      const hadLabel = renderedCredit !== undefined;
-      renderedCredit = credit;
+      this.resize?.cancel();
+      this.resize = null;
+      const hadLabel = this.renderedCredit !== undefined;
+      this.renderedCredit = credit;
       button.setAttribute('aria-label', lines.join(' '));
       button.title = label === 'Credits' ? 'Show all credits' : label + ' · Show all credits';
-      renderBadge(lines, credit);
+      this.renderBadge(lines, credit);
       const after = badge.getBoundingClientRect();
-      if (hadLabel && before.width) {
-        const motion = { duration: 180, easing: 'ease-out' };
-        text.getAnimations().forEach(animation => animation.cancel());
-        text.animate([{ opacity: .25, translate: '0 -3px' }, { opacity: 1, translate: '0 0' }], motion);
-        if (before.width !== after.width || before.height !== after.height) {
-          resize = badge.animate(
-            [before, after].map(({ width, height }) => ({ width: width + 'px', height: height + 'px' })),
-            motion,
-          );
-        }
+      if (!hadLabel || !before.width) return;
+
+      const motion = { duration: 180, easing: 'ease-out' };
+      text.getAnimations().forEach(animation => animation.cancel());
+      text.animate([{ opacity: .25, translate: '0 -3px' }, { opacity: 1, translate: '0 0' }], motion);
+      if (before.width !== after.width || before.height !== after.height) {
+        this.resize = badge.animate(
+          [before, after].map(({ width, height }) => ({ width: width + 'px', height: height + 'px' })),
+          motion,
+        );
       }
     }
 
-    function setOpen(open) {
-      if (listOpen === open) return;
-      listOpen = open;
+    setOpen(open) {
+      const { list, button } = this;
+      if (this.listOpen === open) return;
+      this.listOpen = open;
       list.inert = !open;
       button.setAttribute('aria-expanded', String(open));
 
@@ -631,56 +669,31 @@
       const shown = { opacity: 1, translate: '0 0' };
       const style = getComputedStyle(list);
       const from = list.hidden ? closed : { opacity: style.opacity, translate: style.translate };
-      listMotion?.cancel();
+      this.listMotion?.cancel();
       list.hidden = false;
       if (list.getClientRects().length) {
         const motion = list.animate([from, open ? shown : closed], { duration: 180, easing: 'ease-out', fill: 'both' });
-        listMotion = motion;
+        this.listMotion = motion;
         motion.onfinish = () => {
-          if (listMotion !== motion) return;
-          list.hidden = !listOpen;
+          if (this.listMotion !== motion) return;
+          list.hidden = !this.listOpen;
           motion.cancel();
-          listMotion = null;
+          this.listMotion = null;
         };
       } else {
         list.hidden = !open;
-        listMotion = null;
+        this.listMotion = null;
       }
-      renderAt(time);
+      this.renderAt(this.time);
     }
 
-    function setOpenFromUser(open) {
-      setOpen(open);
-      onToggle?.(open);
+    setOpenFromUser(open) {
+      this.setOpen(open);
+      this.onToggle?.(open);
     }
-
-    button.onclick = () => setOpenFromUser(!listOpen);
-    controls.addEventListener('keydown', (event) => {
-      if (event.key !== 'Escape' || !listOpen) return;
-      event.stopPropagation();
-      setOpenFromUser(false);
-      button.focus();
-    });
-
-    // The player also listens for clicks on its overlay.
-    for (const type of ['pointerdown', 'mousedown', 'click', 'dblclick']) {
-      controls.addEventListener(type, (event) => event.stopPropagation());
-    }
-
-    return {
-      element: controls,
-      get hasEntries() { return entries.length > 0; },
-      get timed() { return timed; },
-      setEntries(next) {
-        entries = next || [];
-        timed = entries.some((credit) => credit.shown.length);
-        list.replaceChildren(...entries.map(renderEntry));
-        if (!entries.length) setOpen(false);
-      },
-      setOpen,
-      renderAt,
-    };
   }
+
+  const playerCredits = new PlayerCredits(touch);
 
   const rgba = (hex, alpha) => {
     const red = parseInt(hex.slice(1, 3), 16);
@@ -757,10 +770,14 @@
     && Number.isFinite(range[1])
     && range[1] > range[0];
 
-  function readBurnedLayout(message) {
-    if (!video || message.captionMask !== captionSource() || !Array.isArray(message.burnedLayout)) return [];
+  function samePicture(message) {
+    if (!video || message.captionMask !== captionSource()) return false;
     const { mediaId, postId } = idsNow(video);
-    if ((mediaId?.toLowerCase() ?? null) !== message.mediaId || (postId?.toLowerCase() ?? null) !== message.postId) return [];
+    return (mediaId?.toLowerCase() ?? null) === message.mediaId && (postId?.toLowerCase() ?? null) === message.postId;
+  }
+
+  function readBurnedLayout(message) {
+    if (!samePicture(message) || !Array.isArray(message.burnedLayout)) return [];
     return message.burnedLayout.slice(0, 5000).filter(cue => isTimeRange(cue) && Array.isArray(cue[2])
       && cue[2].length > 0 && cue[2].length <= 4 && cue[2].every(rect => Array.isArray(rect)
         && rect.length === 4 && rect.every(value => Number.isFinite(value) && value >= 0 && value <= 1)
@@ -826,84 +843,101 @@
       width, height, left, top, right: left + frameWidth, bottom: top + frameHeight };
   }
 
-  function drawBurnedMask(row) {
-    const picture = videoPicture();
-    if (!picture || video.readyState < 2 || video.error) return null;
-    const { x, y, width, height, left, top, right, bottom } = picture;
+  function layoutMaskBands(lines, picture) {
+    const { x, y, left, top, right, bottom, width, height } = picture;
     const margin = width * (.01 + look.blurMargin * .00024);
     const blur = width * .0055;
     const bleed = blur * 3;
     const feather = margin * .6;
+    while (burnedMask.children.length < lines.length) {
+      const band = document.createElement('div');
+      if (!maskUsesBackdrop) band.append(document.createElement('canvas'));
+      burnedMask.append(band);
+    }
+    for (const [i, band] of [...burnedMask.children].entries()) {
+      const line = lines[i];
+      band.hidden = !line;
+      if (!line) continue;
+      const bandLeft = Math.max(left, line.left - margin);
+      const bandTop = Math.max(top, line.top - margin);
+      const bandRight = Math.min(right, line.right + margin);
+      const bandBottom = Math.min(bottom, line.bottom + margin);
+      const fade = `transparent, #000 ${feather}px, #000 calc(100% - ${feather}px), transparent`;
+      Object.assign(band.style, { position: 'absolute', overflow: 'hidden',
+        left: bandLeft + 'px', top: bandTop + 'px', width: bandRight - bandLeft + 'px', height: bandBottom - bandTop + 'px',
+        maskImage: `linear-gradient(to right, ${fade}), linear-gradient(${fade})`, maskComposite: 'intersect' });
+      if (maskUsesBackdrop) {
+        band.style.backdropFilter = `blur(${blur}px)`;
+        continue;
+      }
+
+      const sx = Math.max(x, bandLeft - bleed);
+      const sy = Math.max(y, bandTop - bleed);
+      const sw = Math.min(x + width, bandRight + bleed) - sx;
+      const sh = Math.min(y + height, bandBottom + bleed) - sy;
+      const patch = band.firstElementChild;
+      patch.crop = [(sx - x) / width, (sy - y) / height, sw / width, sh / height];
+      patch.width = Math.ceil(sw * .65);
+      patch.height = Math.ceil(sh * .65);
+      Object.assign(patch.style, { position: 'absolute', maxWidth: 'none', maxHeight: 'none',
+        width: sw + 'px', height: sh + 'px', left: sx - bandLeft + 'px', top: sy - bandTop + 'px', filter: `blur(${blur}px)` });
+    }
+  }
+
+  function layoutBurnedMask(rects, picture) {
+    const { x, y, width, height } = picture;
+    const lines = rects.map(([left, top, right, bottom]) => ({
+      left: Math.max(picture.left, x + left * width),
+      top: Math.max(picture.top, y + top * height),
+      right: Math.min(picture.right, x + right * width),
+      bottom: Math.min(picture.bottom, y + bottom * height),
+    })).filter(line => line.right > line.left && line.bottom > line.top);
+    if (!lines.length) return null;
+
+    const lastLine = lines.reduce((lowest, line) => line.bottom > lowest.bottom ? line : lowest);
+    const center = (lastLine.left + lastLine.right) / 2;
+    const room = Math.min(center - picture.left, picture.right - center);
+    maskAnchor = {
+      x: center,
+      y: (lastLine.top + lastLine.bottom) / 2,
+      width: Math.min((picture.right - picture.left) * .9, 2 * room),
+      height,
+    };
+    layoutMaskBands(lines, picture);
+    return maskAnchor;
+  }
+
+  function drawBurnedMask(row) {
+    const picture = videoPicture();
+    if (!picture || video.readyState < 2 || video.error) return null;
     const key = JSON.stringify([row[0], picture, look.blurMargin]);
     if (key !== maskKey) {
       maskKey = key;
       maskTime = -1;
-      const lines = row[2].map(([l, t, r, b]) => ({
-        l: Math.max(left, x + l * width), t: Math.max(top, y + t * height),
-        r: Math.min(right, x + r * width), b: Math.min(bottom, y + b * height),
-      })).filter(({ l, t, r, b }) => r > l && b > t);
-      if (!lines.length) return null;
-      const lastLine = lines.reduce((lowest, line) => line.b > lowest.b ? line : lowest);
-      const center = (lastLine.l + lastLine.r) / 2;
-      maskAnchor = { x: center, y: (lastLine.t + lastLine.b) / 2,
-        width: Math.min((right - left) * .9, 2 * Math.min(center - left, right - center)), height };
-
-      while (burnedMask.children.length < lines.length) {
-        const band = document.createElement('div');
-        if (!maskUsesBackdrop) band.append(document.createElement('canvas'));
-        burnedMask.append(band);
-      }
-      for (const [i, band] of [...burnedMask.children].entries()) {
-        const line = lines[i];
-        band.hidden = !line;
-        if (!line) continue;
-        const l = Math.max(left, line.l - margin);
-        const t = Math.max(top, line.t - margin);
-        const r = Math.min(right, line.r + margin);
-        const b = Math.min(bottom, line.b + margin);
-        const fade = `transparent, #000 ${feather}px, #000 calc(100% - ${feather}px), transparent`;
-        Object.assign(band.style, { position: 'absolute', overflow: 'hidden',
-          left: l + 'px', top: t + 'px', width: r - l + 'px', height: b - t + 'px',
-          maskImage: `linear-gradient(to right, ${fade}), linear-gradient(${fade})`, maskComposite: 'intersect' });
-        if (maskUsesBackdrop) {
-          band.style.backdropFilter = `blur(${blur}px)`;
-          continue;
-        }
-
-        const sx = Math.max(x, l - bleed);
-        const sy = Math.max(y, t - bleed);
-        const sw = Math.min(x + width, r + bleed) - sx;
-        const sh = Math.min(y + height, b + bleed) - sy;
-        const patch = band.firstElementChild;
-        patch.crop = [(sx - x) / width, (sy - y) / height, sw / width, sh / height];
-        patch.width = Math.ceil(sw * .65);
-        patch.height = Math.ceil(sh * .65);
-        Object.assign(patch.style, { position: 'absolute', maxWidth: 'none', maxHeight: 'none',
-          width: sw + 'px', height: sh + 'px', left: sx - l + 'px', top: sy - t + 'px', filter: `blur(${blur}px)` });
-      }
+      if (!layoutBurnedMask(row[2], picture)) return null;
     }
 
     if (burnedMask.parentNode !== box) box.append(burnedMask);
     if (maskUsesBackdrop) return maskAnchor;
 
     const time = video.getVideoPlaybackQuality?.().totalVideoFrames || video.currentTime;
-    if (maskTime !== time) {
-      const { videoWidth, videoHeight } = video;
-      try {
-        for (const band of burnedMask.children) {
-          if (band.hidden) continue;
-          const patch = band.firstElementChild;
-          const context = patch.getContext('2d');
-          if (!context) return null;
-          const [sx, sy, sw, sh] = patch.crop;
-          context.drawImage(video, sx * videoWidth, sy * videoHeight, sw * videoWidth, sh * videoHeight, 0, 0, patch.width, patch.height);
-        }
-      } catch (error) {
-        if (!(error instanceof DOMException)) throw error;
-        return null;
+    if (maskTime === time) return maskAnchor;
+
+    const { videoWidth, videoHeight } = video;
+    try {
+      for (const band of burnedMask.children) {
+        if (band.hidden) continue;
+        const patch = band.firstElementChild;
+        const context = patch.getContext('2d');
+        if (!context) return null;
+        const [sx, sy, sw, sh] = patch.crop;
+        context.drawImage(video, sx * videoWidth, sy * videoHeight, sw * videoWidth, sh * videoHeight, 0, 0, patch.width, patch.height);
       }
-      maskTime = time;
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      return null;
     }
+    maskTime = time;
     return maskAnchor;
   }
 
@@ -914,12 +948,26 @@
     // The styles only need setting again when the look or the player's height changed.
     const point = captionDrag?.point || (look.place === 'custom' ? look.custom : null);
     const anchor = !point && look.place === 'bottom' ? mask : null;
-    const place = look.place === 'bottom' && look.blurMargin != null && !anchor ? 'top' : look.place;
     const fontSize = Math.max(12, Math.round((anchor?.height || box.clientHeight) * 0.045 * look.size / 100));
     const key = JSON.stringify([look, point, fontSize, anchor]);
     if (captionStyled === key) return;
     captionStyled = key;
 
+    positionCaption(point, anchor, fontSize);
+    styleCaptionText(point, anchor, fontSize);
+  };
+
+  function positionCaption(point, anchor, fontSize) {
+    const place = look.place === 'bottom' && look.blurMargin != null && !anchor ? 'top' : look.place;
+    let top = place === 'top' ? look.lift + '%' : '';
+    let bottom = place === 'bottom' ? look.lift + '%' : '';
+    if (anchor) {
+      top = anchor.y + 'px';
+      bottom = '';
+    } else if (point) {
+      top = '0';
+      bottom = look.keepBottomClear ? '20%' : '0';
+    }
     Object.assign(caption.style, {
       position: 'absolute',
       left: anchor ? anchor.x + 'px' : '0',
@@ -927,15 +975,17 @@
       width: anchor ? anchor.width + 'px' : '',
       fontSize: anchor ? fontSize + 'px' : '',
       transform: anchor ? 'translate(-50%, calc(.65em - 100%))' : '',
-      top: anchor ? anchor.y + 'px' : point ? '0' : place === 'top' ? look.lift + '%' : '',
-      bottom: point ? (look.keepBottomClear ? '20%' : '0') : !anchor && place === 'bottom' ? look.lift + '%' : '',
+      top,
+      bottom,
       padding: point || anchor ? '0' : '0 5%',
       textAlign: 'center',
       pointerEvents: 'none',
       touchAction: look.draggable ? 'none' : '',
       zIndex: '2147483645',
     });
+  }
 
+  function styleCaptionText(point, anchor, fontSize) {
     Object.assign(captionText.style, {
       position: point ? 'absolute' : '',
       left: point ? point.x + '%' : '',
@@ -956,9 +1006,78 @@
       boxDecorationBreak: 'clone',
       textShadow: `0 1px 3px rgba(0,0,0,${0.9 * look.text / 100})`,
     });
-  };
+  }
+
+  let cardSource = null;
+  let cardRegions = [];
+  let drawnCards = '';
+  const cards = document.createElement('div');
+  cards.className = 'jg-sync-credit-replacements';
+  Object.assign(cards.style, { position: 'absolute', inset: '0', pointerEvents: 'none', zIndex: '2147483643' });
+
+  function clearCards() {
+    cards.remove();
+    cards.replaceChildren();
+    drawnCards = '';
+  }
+
+  function setCards(message) {
+    clearCards();
+    cardSource = message;
+    cardRegions = [];
+    if (!samePicture(message) || !Array.isArray(message.entries)) return;
+    for (const entry of message.entries.slice(0, 51)) {
+      const picture = entry?.replacement;
+      if (!picture || !Number.isSafeInteger(picture.durationMs) || typeof entry.title !== 'string'
+          || !Array.isArray(entry.roles) || !Array.isArray(entry.shown)) continue;
+      const lines = [entry.title, ...entry.roles.filter(line => typeof line === 'string').slice(0, 10)];
+      for (const [start, end, boxes] of readBurnedLayout({ ...message, burnedLayout: picture.cues }).slice(0, 100)) {
+        if (start < 0 || end > picture.durationMs || !entry.shown.some(w => isTimeRange(w) && w[0] <= start && end <= w[1])) continue;
+        cardRegions.push({ start, end, boxes, lines, duration: picture.durationMs });
+      }
+    }
+  }
+
+  // Credits follow the picture clock even when captions are hidden or delayed.
+  function drawCards() {
+    if (!cardRegions.length) return;
+    if (!box || !samePicture(cardSource) || video.readyState < 2 || video.error) return clearCards();
+    const time = video.currentTime * 1000;
+    const active = cardRegions.filter(r => r.start <= time && time < r.end && Math.abs(video.duration * 1000 - r.duration) <= 750);
+    if (!active.length) return clearCards();
+    const frame = videoPicture();
+    if (!frame) return clearCards();
+    const key = JSON.stringify([frame, active]);
+    if (drawnCards === key && cards.parentNode === box) return;
+    clearCards();
+    drawnCards = key;
+    box.append(cards);
+    for (const { boxes, lines } of active) {
+      const group = document.createElement('div');
+      cards.append(group);
+      for (const [i, [l, t, r, b]] of boxes.entries()) {
+        const left = frame.x + l * frame.width, top = frame.y + t * frame.height;
+        const width = (r - l) * frame.width, height = (b - t) * frame.height;
+        if (left < frame.left || top < frame.top || left + width > frame.right || top + height > frame.bottom) {
+          group.remove();
+          break;
+        }
+        const band = document.createElement('div');
+        band.textContent = i === boxes.length - 1 ? lines.slice(i).join(' · ') : (lines[i] || '');
+        Object.assign(band.style, { position: 'absolute', left: left + 'px', top: top + 'px',
+          width: width + 'px', height: height + 'px', background: '#101115', color: '#fff', overflow: 'hidden',
+          textAlign: 'center', whiteSpace: 'nowrap', font: '600 ' + height * .78 + 'px/' + height + 'px Arial, sans-serif' });
+        group.append(band);
+        if (!band.textContent) { group.remove(); break; }
+        const size = height * .78 * Math.min(1, width / band.scrollWidth);
+        if (size < 8) { group.remove(); break; }
+        band.style.fontSize = size + 'px';
+      }
+    }
+  }
 
   const drawCredits = () => {
+    drawCards();
     const overlay = playerCredits.element;
     if (!playerCredits.hasEntries || !video || !box) {
       overlay.remove();
@@ -1016,12 +1135,16 @@
     caption.remove();
     clearBurnedMask();
     burnedCues = [];
+    cardRegions = [];
+    clearCards();
     playerCredits.element.remove();
   };
 
   const mount = (v, into) => {
     finishCaptionDrag(false);
     if (v !== video) {
+      cardRegions = [];
+      clearCards();
       burnedCues = [];
       clearBurnedMask();
     }
@@ -1145,67 +1268,63 @@
       }));
   };
 
+  function applyHeat(message) {
+    heat = null;
+    if (Array.isArray(message.acts) && message.acts.length >= 4) {
+      heat = Float64Array.from(message.acts, Number);
+    }
+    strip.dataset.key = '';
+  }
+
+  function applySubtitles(message) {
+    cues = null;
+    if (Array.isArray(message.cues)) {
+      cues = message.cues.filter((cue) => isTimeRange(cue) && typeof cue[2] === 'string');
+    }
+    clearBurnedMask();
+    burnedSource = video?.currentSrc;
+    burnedDuration = Number.isInteger(message.burnedDuration) ? message.burnedDuration : null;
+    burnedCues = readBurnedLayout(message);
+    repaint();
+    send();
+  }
+
   const onMessage = (e) => {
     if (e.source !== frame.contentWindow || e.origin !== PANEL_ORIGIN) return;
 
     const message = e.data || {};
-
     switch (message.type) {
       case 'hello':
         panelReady = true;
         send();
         break;
-
       case 'size':
-        resizeFrame(message);
-        break;
-
+        return resizeFrame(message);
       case 'hover':
         panelHovered = !!message.on;
         break;
-
       case 'ids':
         if (Array.isArray(message.ids)) applySettings(message);
         break;
-
       case 'heat':
-        heat = null;
-        if (Array.isArray(message.acts) && message.acts.length >= 4) {
-          heat = Float64Array.from(message.acts, Number);
-        }
-        strip.dataset.key = '';
-        break;
-
+        return applyHeat(message);
       case 'subs':
-        cues = null;
-        if (Array.isArray(message.cues)) {
-          cues = message.cues.filter((cue) => isTimeRange(cue) && typeof cue[2] === 'string');
-        }
-        clearBurnedMask();
-        burnedSource = video?.currentSrc;
-        burnedDuration = Number.isInteger(message.burnedDuration) ? message.burnedDuration : null;
-        burnedCues = readBurnedLayout(message);
-        repaint();
-        send();
-        break;
-
+        return applySubtitles(message);
       case 'look':
         if (message.look) look = readLook(message.look);
         break;
-
       case 'credits':
+        if (message.captionMask && !samePicture(message)) break;
+        setCards(message);
         playerCredits.setEntries(readCredits(message.entries ?? message.links));
         repaint();
         break;
-
       case 'pause':
         video?.pause();
         break;
-
       case 'play':
         video?.play()?.catch(() => {});
         break;
-
       case 'close':
         teardown();
         break;
@@ -1246,22 +1365,17 @@
 
   // The outline grows out of the badge's corner in two arms, one along each edge, and each
   // arm fades out at its end. outlineAmount is how far they get (at 100 they meet).
-  const styleRing = (ring, el, fromCorner, rect = null) => {
-    const elRect = el.getBoundingClientRect();
-    const width = (rect || elRect).width;
-    const height = (rect || elRect).height;
-
-    const amount = outlineAmount / 100;
+  const ringBackground = (width, height, fromCorner, amount) => {
     const armLength = amount * (width + height);
     const fadeLength = amount >= 1 ? 0 : Math.min(160, armLength * 0.7);
     const clear = `rgba(${glow},0)`;
 
-    // One side of the box as a gradient. An arm covers two sides, and `already` is how
+    // One side of the box as a gradient. An arm covers two sides, and `usedLength` is how
     // much of the arm was used up on the first.
-    const side = (direction, position, size, already) => {
-      if (armLength > already) {
-        const solid = Math.max(0, armLength - fadeLength - already);
-        const gradient = `linear-gradient(${direction},${accent} 0,${accent} ${solid}px,${clear} ${armLength - already}px)`;
+    const side = (direction, position, size, usedLength) => {
+      if (armLength > usedLength) {
+        const solid = Math.max(0, armLength - fadeLength - usedLength);
+        const gradient = `linear-gradient(${direction},${accent} 0,${accent} ${solid}px,${clear} ${armLength - usedLength}px)`;
         return `${gradient} ${position}/${size} no-repeat,`;
       }
       return '';
@@ -1278,11 +1392,18 @@
     const cornerGlow = `radial-gradient(${Math.round(glowX)}px ${Math.round(glowY)}px at `
       + `${left ? 'left' : 'right'} ${top ? 'top' : 'bottom'},rgba(${glow},.28),${clear})`;
 
-    const background = side(across, `0 ${top ? 0 : '100%'}`, '100% 3px', 0)
+    return side(across, `0 ${top ? 0 : '100%'}`, '100% 3px', 0)
       + side(down, `${left ? '100%' : 0} 0`, '3px 100%', width)
       + side(down, `${left ? 0 : '100%'} 0`, '3px 100%', 0)
       + side(across, `0 ${top ? '100%' : 0}`, '100% 3px', height)
       + cornerGlow;
+  };
+
+  const styleRing = (ring, el, fromCorner, rect = null) => {
+    const elRect = el.getBoundingClientRect();
+    const { width, height } = rect || elRect;
+    const amount = outlineAmount / 100;
+    const background = ringBackground(width, height, fromCorner, amount);
 
     Object.assign(ring.style, {
       position: 'absolute',
@@ -1470,35 +1591,7 @@
     return wrapper;
   };
 
-  const findTargets = (targets) => {
-    const add = (el, kind, post, exact = false) => {
-      const ringAt = outlineArea === 'post' && post ? post : el;
-      targets.set(el, { kind, ringAt, exact });
-    };
-
-    // On Fansly the post element's own box is the visible post. Everywhere else
-    // postBox() has to measure it.
-    const addPlayer = (el) => {
-      const fanslyPost = el.closest('.feed-item-content') || el.closest('app-post');
-      add(el, 'player', fanslyPost || cardOf(el), !!fanslyPost);
-    };
-
-    // Fansly attachments. The <video> is hidden until play, so the media box gets the badge
-    for (const el of document.querySelectorAll('[data-media-id]')) {
-      const v = el.querySelector('video');
-      if (!v || (video && el.contains(video)) || el.getBoundingClientRect().width < 120) continue;
-      if (!isKnown(el.getAttribute('data-media-id')) && !isKnown(idsOf(v).postId)) continue;
-
-      addPlayer(el);
-    }
-
-    for (const v of document.querySelectorAll('video')) {
-      if (v === video || !isMainVideo(v) || v.closest('[data-media-id]')) continue;
-
-      const { mediaId, postId } = idsOf(v);
-      if (isKnown(mediaId) || isKnown(postId)) addPlayer(playerBox(v));
-    }
-
+  function findPosters(add) {
     // OnlyFans only adds the <video> on play. Before that, badge the post's biggest image.
     // (posts with a player or a Fansly media box were done above)
     for (const link of document.querySelectorAll('a[href]')) {
@@ -1518,7 +1611,9 @@
       const poster = posterBox(card);
       if (poster) add(poster, 'poster', card);
     }
+  }
 
+  function findThumbnails(add) {
     // thumbnail grids: Pornhub ?viewkey= and ManyVids /Video/<id> links
     for (const link of document.querySelectorAll('a[href*="viewkey="], a[href*="/Video/"]')) {
       const viewkey = new URL(link.href, location.href).searchParams.get('viewkey');
@@ -1527,7 +1622,78 @@
       const img = isKnown(id) && link.querySelector('img');
       if (img && img.parentElement && img.getBoundingClientRect().width >= 80) add(img.parentElement, 'thumb');
     }
+  }
+
+  const findTargets = (targets) => {
+    const add = (el, kind, post, exact = false) => {
+      const ringAt = outlineArea === 'post' && post ? post : el;
+      targets.set(el, { kind, ringAt, exact });
+    };
+
+    // On Fansly the post element's own box is the visible post. Everywhere else
+    // postBox() has to measure it.
+    const addPlayer = (el) => {
+      const fanslyPost = el.closest('.feed-item-content') || el.closest('app-post');
+      add(el, 'player', fanslyPost || cardOf(el), !!fanslyPost);
+    };
+
+    // Fansly attachments. The <video> is hidden until play, so the media box gets the badge
+    for (const el of document.querySelectorAll('[data-media-id]')) {
+      const candidate = el.querySelector('video');
+      if (!candidate || (video && el.contains(video)) || el.getBoundingClientRect().width < 120) continue;
+      if (!isKnown(el.getAttribute('data-media-id')) && !isKnown(idsOf(candidate).postId)) continue;
+
+      addPlayer(el);
+    }
+
+    for (const candidate of document.querySelectorAll('video')) {
+      if (candidate === video || !isMainVideo(candidate) || candidate.closest('[data-media-id]')) continue;
+
+      const { mediaId, postId } = idsOf(candidate);
+      if (isKnown(mediaId) || isKnown(postId)) addPlayer(playerBox(candidate));
+    }
+
+    findPosters(add);
+    findThumbnails(add);
   };
+
+  function removeStaleMarks(marks, targets) {
+    for (const [el, mark] of marks) {
+      if (targets.has(el)) continue;
+      marks.delete(el);
+      fadeOut(mark);
+    }
+  }
+
+  function createRing(el) {
+    makePositioned(el);
+    const ring = document.createElement('div');
+    ring.setAttribute('aria-hidden', 'true');
+    el.append(ring);
+    rings.set(el, ring);
+
+    // fade in, pulse a couple of times, then hold
+    ring.animate(
+      [{ opacity: 0 }, { opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }],
+      { duration: 3000, easing: 'ease-in-out' },
+    );
+    return ring;
+  }
+
+  function createBadge(el) {
+    makePositioned(el);
+    const badge = document.createElement('div');
+    badge.innerHTML = WAVE_ICON + '<span>Sync</span>';
+    badge.setAttribute('aria-hidden', 'true');
+    el.append(badge);
+    badges.set(el, badge);
+
+    badge.animate(
+      [{ opacity: 0, transform: 'scale(.85)' }, { opacity: 1, transform: 'none' }],
+      { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1.2)' },
+    );
+    return badge;
+  }
 
   const drawBadges = (targets) => {
     const ringTargets = new Set();
@@ -1542,57 +1708,18 @@
       else mediaOfPost.set(target.ringAt, el);
     }
 
-    for (const [el, badge] of badges) {
-      if (targets.has(el)) continue;
-      badges.delete(el);
-      fadeOut(badge);
-    }
-
-    for (const [el, ring] of rings) {
-      if (ringTargets.has(el)) continue;
-      rings.delete(el);
-      fadeOut(ring);
-    }
+    removeStaleMarks(badges, targets);
+    removeStaleMarks(rings, ringTargets);
 
     for (const el of ringTargets) {
-      let ring = rings.get(el);
-
-      if (!ring) {
-        makePositioned(el);
-        ring = document.createElement('div');
-        ring.setAttribute('aria-hidden', 'true');
-        el.append(ring);
-        rings.set(el, ring);
-
-        // fade in, pulse a couple of times, then hold
-        ring.animate(
-          [{ opacity: 0 }, { opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }, { opacity: 1 }],
-          { duration: 3000, easing: 'ease-in-out' },
-        );
-      }
-
+      const ring = rings.get(el) || createRing(el);
       // An outline around a whole post always starts top left.
       if (mediaOfPost.has(el)) styleRing(ring, el, 'tl', postBox(el, mediaOfPost.get(el)));
       else styleRing(ring, el, exactPosts.has(el) ? 'tl' : corner);
     }
 
     for (const [el, { kind }] of targets) {
-      let badge = badges.get(el);
-
-      if (!badge) {
-        makePositioned(el);
-        badge = document.createElement('div');
-        badge.innerHTML = WAVE_ICON + '<span>Sync</span>';
-        badge.setAttribute('aria-hidden', 'true');
-        el.append(badge);
-        badges.set(el, badge);
-
-        badge.animate(
-          [{ opacity: 0, transform: 'scale(.85)' }, { opacity: 1, transform: 'none' }],
-          { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1.2)' },
-        );
-      }
-
+      const badge = badges.get(el) || createBadge(el);
       styleBadge(badge, el, kind);
     }
   };
@@ -1771,7 +1898,7 @@
     }
   };
 
-  const showStrip = (pointerX, pointerY) => {
+  function nearbySeekBar(pointerX, pointerY) {
     const hasDuration = video && Number.isFinite(video.duration) && video.duration > 0;
     const bar = preview !== 'off' && heat && box && hasDuration && seekBar();
     const barRect = bar && bar.getBoundingClientRect();
@@ -1781,7 +1908,30 @@
       && pointerX <= barRect.right
       && pointerY >= barRect.top - 24
       && pointerY <= barRect.bottom + 16;
-    if (!nearBar) {
+    return nearBar ? barRect : null;
+  }
+
+  function drawStrip(around, width, height, duration, pointerTime) {
+    // only redraw when something changed
+    const key = around ? `a:${width}:${Math.round(pointerTime / 50)}` : `w:${width}:${duration}`;
+    if (strip.dataset.key === key) return;
+    strip.dataset.key = key;
+
+    const scale = devicePixelRatio || 1;
+    strip.width = Math.round(width * scale);
+    strip.height = Math.round(height * scale);
+
+    const ctx = strip.getContext('2d');
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    if (around) drawWaves(ctx, width, height, pointerTime - 15000, pointerTime + 15000, pointerTime);
+    else drawWhole(ctx, width, height, duration);
+  }
+
+  const showStrip = (pointerX, pointerY) => {
+    const barRect = nearbySeekBar(pointerX, pointerY);
+    if (!barRect) {
       strip.style.opacity = '0';
       return;
     }
@@ -1794,23 +1944,7 @@
     const height = around ? 54 : 18;
     const pointerTime = Math.max(0, Math.min(1, (pointerX - barRect.left) / barRect.width)) * duration;
 
-    // only redraw when something changed
-    const key = around ? `a:${width}:${Math.round(pointerTime / 50)}` : `w:${width}:${duration}`;
-    if (strip.dataset.key !== key) {
-      strip.dataset.key = key;
-
-      const scale = devicePixelRatio || 1;
-      strip.width = Math.round(width * scale);
-      strip.height = Math.round(height * scale);
-
-      const ctx = strip.getContext('2d');
-      ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      ctx.clearRect(0, 0, width, height);
-
-      if (around) drawWaves(ctx, width, height, pointerTime - 15000, pointerTime + 15000, pointerTime);
-      else drawWhole(ctx, width, height, duration);
-    }
-
+    drawStrip(around, width, height, duration, pointerTime);
     if (strip.parentNode !== box) box.append(strip);
 
     let left = barRect.left - boxRect.left;
